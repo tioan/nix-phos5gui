@@ -83,7 +83,7 @@ The GUI expects a PM5 with `CAPABILITIES_VERSION` 13 (`hw version`). If the PM5 
 - reads the version status in the shape the backend sends it and treats identical version strings as a match (no false flash prompt);
 - shows the PM5 tabs for a device the client reports as "Proxmark5";
 - PM5 panels use the firmware's real commands and structs: BWM battery (`bwm_battery_info_t`), CEP (`cep_status_t`), factory info (`CMD_EEPROM_FACTORY_INFO_READ`), RGB colour (`CMD_PM5_RGB_SET`). FPGA status, RGB read-back, power rails and antenna telemetry have no firmware command; their panels say so and send nothing. Upstream used opcodes there that belong to other firmware commands (for example `CMD_FPGA_BITSTREAM_CONFIG_START`, `CMD_PM5_POWERSAVE`, `CMD_ANT_CONTROL_WRITE`);
-- the PM5 provisioning flow writes the FPGA image with `hw fpga config -f fpga_pm5` and checks it with `hw version`, instead of sending the whole image in one frame.
+- the PM5 provisioning flow writes the FPGA image with the client (`pm5 fpga upgrade -f fpga_pm5`, or `hw fpga config` on older clients) and checks it with `hw version`, instead of sending the whole image in one frame.
 
 `pkgs/phos5gui-tcp-transport.patch`, to reach a PM5 BWM over Wi-Fi (tested on a PM5 with BWM from macOS, 2026-12-12):
 
