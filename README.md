@@ -54,6 +54,17 @@ On macOS, start the GUI with `phosphor` (or `nix run`), not by double-clicking t
 
 The GUI expects a PM5 with `CAPABILITIES_VERSION` 13 (`hw version`). If the PM5 still runs firmware from another build, such as upstream's Windows release, flash the matching firmware first, from the GUI or with nix-proxmark5's `pm3-flash-bootrom` and `pm3-flash-fullimage`.
 
+## Wi-Fi and Bluetooth LE
+A PM5 BWM can be used without a cable. This is the short version for users; the patch notes under "Changes to upstream" have the details.
+- Wi-Fi: add `tcp:<host>:<port>` to `PHOSPHOR_TCP_PORTS` or to `$XDG_CONFIG_HOME/phos5gui/tcp-ports` (else `~/.config/phos5gui/tcp-ports`). Port 18888 is the default of `pm5 bwm wifi on --port`; if you set another one on the BWM, use that. 18888 is taken from the client source and docs, not measured on a device.
+- Bluetooth LE: add `ble:<name|UUID>` to the same two places, for example `ble:Proxmark5`. The `proxmark3` client from nix-proxmark5 v0.2.0 opens the port itself. There is no bridge script and no extra Bluetooth crate.
+- Wi-Fi setup: the "WI-FI SETUP" button in the BWM panel runs `pm5 bwm wifi on|status|off` over the active link and offers to switch to the `tcp:` address it finds. Add that address to `tcp-ports` to keep it after the GUI exits.
+- Flashing firmware, bootrom and FPGA works over USB only. Over `tcp:` and `ble:` the GUI refuses it.
+- macOS asks for Bluetooth access the first time a `ble:` port is used. Allow it for the app that started the GUI (Terminal, or the `.app`). If you denied it, switch it on again under System Settings, Privacy & Security, Bluetooth.
+- A BLE link is not encrypted unless the BWM requires pairing. The setup dialog warns about this and sends the Wi-Fi password only after you confirm. Do the Wi-Fi setup over USB if you can.
+
+What was tested: the patches apply and the package builds. What was not: Wi-Fi, BLE and the setup dialog on a real BWM, and the macOS Bluetooth prompt. Treat all three as untested on hardware.
+
 ## Changes to upstream
 
 `pkgs/phos5gui-unix.patch`, needed because upstream only builds for Windows:
