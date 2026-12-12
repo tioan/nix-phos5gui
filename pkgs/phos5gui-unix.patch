@@ -286,7 +286,7 @@ index eb75c04..f4438a7 100644
      }
  
 diff --git a/src-tauri/src/probe/ng_protocol.rs b/src-tauri/src/probe/ng_protocol.rs
-index 2fac64d..881868d 100644
+index 2fac64d..0a52dab 100644
 --- a/src-tauri/src/probe/ng_protocol.rs
 +++ b/src-tauri/src/probe/ng_protocol.rs
 @@ -156,18 +156,20 @@ pub struct NgResponse {
@@ -316,7 +316,40 @@ index 2fac64d..881868d 100644
              }
          }
      }
-@@ -778,6 +780,12 @@ mod tests {
+@@ -192,7 +194,9 @@ pub fn build_ng_frame(cmd: u16, payload: &[u8]) -> Vec<u8> {
+     frame.extend_from_slice(payload);
+ 
+     let crc = crc16(&frame[..COMMAND_PREAMBLE_LEN + payload.len()]);
+-    frame.extend_from_slice(&crc.to_le_bytes());
++    // The firmware compares `(first << 8) + second` (first = CRC low byte)
++    // with the little-endian postamble u16, so the CRC goes high byte first.
++    frame.extend_from_slice(&crc.to_be_bytes());
+     frame
+ }
+ 
+@@ -228,10 +232,13 @@ pub fn read_ng_response(port: &mut dyn SerialPort) -> Result<NgResponse, AppErro
+     port.read_exact(&mut post).map_err(|e| {
+         AppError::CommandFailed(format!("Failed to read NG response postamble: {e}"))
+     })?;
+-    let crc = u16::from_le_bytes([post[0], post[1]]);
++    // Over USB the firmware sends the postamble magic instead of a CRC;
++    // a real CRC is sent high byte first (see build_ng_frame).
++    let postamble = u16::from_le_bytes([post[0], post[1]]);
++    let crc = u16::from_be_bytes([post[0], post[1]]);
+ 
+     let expected_crc = crc16(&[&pre[..], &data].concat());
+-    if crc != POSTAMBLE_MAGIC && crc != expected_crc {
++    if postamble != POSTAMBLE_MAGIC && crc != expected_crc {
+         return Err(AppError::CommandFailed(format!(
+             "NG response CRC mismatch: got 0x{crc:04X}, expected 0x{expected_crc:04X}"
+         )));
+@@ -773,11 +780,26 @@ mod tests {
+         );
+         assert_eq!(&frame[8..10], &[0xAA, 0xBB]);
+         assert_eq!(
+-            u16::from_le_bytes([frame[10], frame[11]]),
++            u16::from_be_bytes([frame[10], frame[11]]),
+             crc16(&frame[..10])
          );
      }
  
@@ -324,6 +357,15 @@ index 2fac64d..881868d 100644
 +    fn crc16_is_crc_14443_a() {
 +        // Standard check value of CRC-16/ISO-IEC-14443-3-A.
 +        assert_eq!(crc16(b"123456789"), 0xBF05);
++    }
++
++    #[test]
++    fn ping_frame_matches_firmware_capture() {
++        // CMD_PING with payload 0..32, accepted by a PM5 (echo verified on hardware).
++        let payload: Vec<u8> = (0..32u8).collect();
++        let frame = build_ng_frame(CMD_PING, &payload);
++        assert_eq!(&frame[..8], &[0x50, 0x4d, 0x33, 0x61, 0x20, 0x80, 0x09, 0x01]);
++        assert_eq!(&frame[frame.len() - 2..], &[0x19, 0x83]);
 +    }
 +
      #[test]
