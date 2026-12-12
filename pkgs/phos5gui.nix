@@ -126,10 +126,16 @@ rustPlatform.buildRustPackage (finalAttrs: {
   # from nix-proxmark5 v0.2.0 on) opens the BLE link itself, and the GUI's own
   # NG queries are relayed through it. It applies on top of the tcp-transport
   # patch and adds no crates, so cargoHash stays.
+  #
+  # The port-filter patch keeps ports that cannot be a PM3 (macOS
+  # /dev/cu.Bluetooth-Incoming-Port, debug consoles) out of the detection
+  # sweep: serialport lists every tty, and opening the Bluetooth one blocks
+  # for the whole 3 s probe timeout on every run.
   patches = [
     ./phos5gui-unix.patch
     ./phos5gui-tcp-transport.patch
     ./phos5gui-ble.patch
+    ./phos5gui-port-filter.patch
   ];
 
   cargoRoot = "src-tauri";

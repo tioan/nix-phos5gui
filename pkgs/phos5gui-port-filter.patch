@@ -1,0 +1,82 @@
+diff --git a/src-tauri/src/pm3/connection.rs b/src-tauri/src/pm3/connection.rs
+index 3a8822b..9b03d7d 100644
+--- a/src-tauri/src/pm3/connection.rs
++++ b/src-tauri/src/pm3/connection.rs
+@@ -1860,9 +1860,14 @@ fn build_port_candidates() -> Vec<String> {
+         }
+     }
+ 
++    // serialport lists every tty on the machine (on macOS e.g.
++    // /dev/cu.Bluetooth-Incoming-Port, whose open blocks for seconds). Only
++    // ports the rest of the app accepts can be a PM3, so probe only those.
++    scored = only_probeable_ports(scored);
++
+     // If serialport couldn't list ports (or returned none), fall back to static list
+     if scored.is_empty() {
+-        scored = build_fallback_candidates();
++        scored = only_probeable_ports(build_fallback_candidates());
+     }
+ 
+     // Network and BLE devices cannot be enumerated. Ports named in
+@@ -1880,6 +1885,16 @@ fn build_port_candidates() -> Vec<String> {
+     scored.into_iter().map(|(_, port)| port).collect()
+ }
+ 
++/// Drop enumerated serial ports that can never be a PM3 (same check as
++/// `port_is_valid`: USB serial names only), so detection does not spend its
++/// timeout on them.
++fn only_probeable_ports(scored: Vec<(u32, String)>) -> Vec<(u32, String)> {
++    scored
++        .into_iter()
++        .filter(|(_, port)| port_is_valid(port))
++        .collect()
++}
++
+ /// Score of a `tcp:` candidate: above every serial heuristic (max 10+50+30+30).
+ const TCP_CANDIDATE_SCORE: u32 = 200;
+ /// Score of a `ble:` candidate: below every serial port (they start at 10).
+@@ -2278,7 +2293,7 @@ mod tests {
+         is_safe_pm3_command_chain, is_t55xx_memory_cmd, pm3_error_line, rejected_command,
+         validate_interactive_command,
+     };
+-    use super::{acquire_port_lock, port_is_valid, wireless_candidate_score};
++    use super::{acquire_port_lock, only_probeable_ports, port_is_valid, wireless_candidate_score};
+     use crate::probe::transport;
+     use std::time::Duration;
+ 
+@@ -2292,6 +2307,35 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn detection_skips_ports_that_cannot_be_a_pm3_but_keeps_usb_serial_ports() {
++        let listed = [
++            "/dev/cu.Bluetooth-Incoming-Port",
++            "/dev/tty.Bluetooth-Incoming-Port",
++            "/dev/cu.debug-console",
++            "/dev/cu.usbmodemiceman1",
++            "/dev/tty.usbmodem14101",
++            "/dev/ttyACM0",
++            "/dev/ttyUSB1",
++            "COM3",
++        ]
++        .map(|p| (10, p.to_string()));
++        let kept: Vec<String> = only_probeable_ports(listed.to_vec())
++            .into_iter()
++            .map(|(_, p)| p)
++            .collect();
++        assert_eq!(
++            kept,
++            [
++                "/dev/cu.usbmodemiceman1",
++                "/dev/tty.usbmodem14101",
++                "/dev/ttyACM0",
++                "/dev/ttyUSB1",
++                "COM3"
++            ]
++        );
++    }
++
+     #[test]
+     fn ble_candidates_rank_below_usb_and_tcp_above_it() {
+         // The lowest serial score is 10 (base); tcp is above every serial score.
