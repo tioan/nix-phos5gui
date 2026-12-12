@@ -89,9 +89,15 @@ rustPlatform.buildRustPackage (finalAttrs: {
   # The tcp-transport patch lets the GUI reach a PM5 BWM over Wi-Fi
   # (`tcp:<host>:<port>`, default port 18888), see README. It applies on top
   # of the unix patch.
+  #
+  # The ble patch accepts `ble:<name|UUID>` ports: the client (proxmark3-pm5
+  # from nix-proxmark5 v0.2.0 on) opens the BLE link itself, and the GUI's own
+  # NG queries are relayed through it. It applies on top of the tcp-transport
+  # patch and adds no crates, so cargoHash stays.
   patches = [
     ./phos5gui-unix.patch
     ./phos5gui-tcp-transport.patch
+    ./phos5gui-ble.patch
   ];
 
   cargoRoot = "src-tauri";

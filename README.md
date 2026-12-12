@@ -75,8 +75,20 @@ The GUI expects a PM5 with `CAPABILITIES_VERSION` 13 (`hw version`). If the PM5 
 - timeouts are three times longer on `tcp:` links;
 - firmware, bootrom and FPGA flashing is refused unless the PM5 is connected over USB.
 
-Port 18888 is the default of `hw bwm wifi --port`: the client sends it to the BWM as the TCP listen port (`client/src/cmdbwm.c:304` and `:344-345`, proxmark3 `8a2ea65`, the revision pinned through nix-proxmark5), and the docs name it as the listen default (`doc/md/PM5_Start_Here/PM5-BWM-USAGE.md:344`, `:361`). The BWM firmware ships as a binary and nothing here has been measured on a device, so treat it as documented, not confirmed on hardware. If the BWM was set up with another `--port`, use that one in `tcp-ports`.
+Port 18888 is the default of `pm5 bwm wifi on --port` (`hw bwm wifi --port` in clients before the rename): the client sends it to the BWM as the TCP listen port. In `client/src/cmdbwm.c` of proxmark3 `df01f8a`, the revision nix-proxmark5 v0.2.0 pins, the option reads "TCP / UDP server listen port (default 18888)". The docs name the same default (`doc/md/PM5_Start_Here/PM5-BWM-USAGE.md`). The BWM firmware ships as a binary and nothing here has been measured on a device, so treat it as documented, not confirmed on hardware. If the BWM was set up with another `--port`, use that one in `tcp-ports`.
 
+`pkgs/phos5gui-ble.patch`, to reach a PM5 BWM over Bluetooth LE without a bridge (not yet tested on hardware). It applies on top of the tcp-transport patch, adds no crates and so leaves `cargoHash` alone. It needs the `proxmark3` client of nix-proxmark5 v0.2.0, which opens `ble:` ports itself (CoreBluetooth on macOS, BlueZ on Linux); this flake takes that input from the tag `v0.2.0`.
+- accepts `ble:<name|UUID>` as a port, for example `ble:Proxmark5` (the BWM's default name) or the peripheral UUID that `proxmark3 --list` prints on macOS. Names and UUIDs may use letters, digits, `.`, `_` and `-`, up to 64 characters. The port is handed to the spawned client as `-p ble:...`, for single commands and for the persistent session;
+- lists `ble:` ports in the same two places as `tcp:` ones, `PHOSPHOR_TCP_PORTS` and the `tcp-ports` file (the names stay for compatibility). Detection does not scan for BLE devices by itself: a scan takes seconds, blocks the single BLE link and triggers the system's Bluetooth prompt. A configured `ble:` port is tried after the USB ports, a `tcp:` one before them:
+  ```sh
+  echo 'ble:Proxmark5' >> ~/.config/phos5gui/tcp-ports
+  ```
+- the GUI's own NG queries (the PM5 panels, capability probe) do not open `ble:` themselves, the GUI has no BLE stack. Each query is relayed through a one-shot `proxmark3 -p ble:... -l phos5gui-ng.lua` that sends the frame with the client's Lua `core.SendCommandNG` and prints the reply. The script is written to the dumps directory (`PHOSPHOR_DUMPS_DIR`) on first use. The relay is not connected to the persistent session: it needs its own client, so it is refused while the session is open;
+- the BWM takes one BLE client at a time, so everything on BLE is strictly serialized: all `ble:` ports share one lock (a name and a UUID can be the same device), one relayed query runs at a time in the whole app, and spawns, relayed queries and the persistent session refuse to start while another one holds the link. Every query connects anew, which takes a few seconds on BLE;
+- timeouts are three times longer on `ble:` links, with 20 s on top for the client's scan and connect;
+- firmware, bootrom and FPGA flashing is refused over BLE, like over `tcp:`;
+- adds `src-tauri/Info.plist` with `NSBluetoothAlwaysUsageDescription`, which Tauri merges into the macOS bundle. macOS ties a child process's Bluetooth access to the app that started it, so the app's bundle needs the key for the spawned client; an app without it is ended by the system at the first Bluetooth use.
+Not verified: BLE on hardware, the relay script against a real client (the Lua binding is used as documented in the client source), and the Info.plist in a macOS bundle.
 `tauri.conf.json` is changed at build time: no Windows sidecar and DLLs, only the firmware tree and the capabilities manifest as resources.
 
 ## Updating
