@@ -112,8 +112,8 @@ rustPlatform.buildRustPackage (finalAttrs: {
   # macOS's /dev/cu.usbmodem* ports (detection picks them, and every
   # command was then refused as "Invalid port"), puts the executable's
   # directory first on PATH, finds the firmware in a macOS .app's
-  # Resources, writes logs and dumps to $XDG_STATE_HOME/phos5gui when the
-  # executable's directory is read-only ($PHOSPHOR_LOG_DIR and
+  # Resources, always writes logs and dumps to $XDG_STATE_HOME/phos5gui (even
+  # when the app bundle is writable; $PHOSPHOR_LOG_DIR and
   # $PHOSPHOR_DUMPS_DIR still override), names `proxmark3`, not
   # `proxmark3.exe`, in the log header, and keeps the card history in
   # $XDG_DATA_HOME/phos5gui (empty or relative XDG_* values are ignored).
