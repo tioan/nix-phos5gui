@@ -85,7 +85,14 @@ rustPlatform.buildRustPackage (finalAttrs: {
   # Upstream only builds for Windows. The patch fixes a use-after-move in
   # the non-Windows spawn path and lets dumps go to $PHOSPHOR_DUMPS_DIR
   # instead of next to the (read-only) executable.
-  patches = [ ./phos5gui-unix.patch ];
+  #
+  # The tcp-transport patch lets the GUI reach a PM5 BWM over Wi-Fi
+  # (`tcp:<host>:<port>`, default port 18888), see README. It applies on top
+  # of the unix patch.
+  patches = [
+    ./phos5gui-unix.patch
+    ./phos5gui-tcp-transport.patch
+  ];
 
   cargoRoot = "src-tauri";
   buildAndTestSubdir = finalAttrs.cargoRoot;

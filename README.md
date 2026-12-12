@@ -61,6 +61,13 @@ The GUI expects a PM5 with `CAPABILITIES_VERSION` 13 (`hw version`). If the PM5 
 - fixes a use-after-move in the non-Windows path that spawns `proxmark3` (upstream does not compile on Linux or macOS without it);
 - adds `PHOSPHOR_DUMPS_DIR`, since upstream writes dumps next to its executable, which is read-only in the Nix store.
 
+`pkgs/phos5gui-tcp-transport.patch`, to reach a PM5 BWM over Wi-Fi (not yet tested on hardware):
+
+- accepts `tcp:<host>:<port>` as a port, next to the USB serial ports, for the `proxmark3` client and for the GUI's own NG queries (the BWM listens on port 18888);
+- `PHOSPHOR_TCP_PORTS` (comma or space separated) adds `tcp:` ports to the ones device detection tries, first in line;
+- timeouts are three times longer on `tcp:` links;
+- firmware, bootrom and FPGA flashing is refused unless the PM5 is connected over USB.
+
 `tauri.conf.json` is changed at build time: no Windows sidecar and DLLs, only the firmware tree and the capabilities manifest as resources.
 
 ## Updating
