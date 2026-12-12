@@ -23,16 +23,16 @@
         ]
       },
       "locked": {
-        "lastModified": 1797113007,
-        "narHash": "sha256-5gaVppWZLy+iCqepX5fzRGNjLGtyy4Bf508h6UkD5ls=",
+        "lastModified": 1797116753,
+        "narHash": "sha256-D0YGHTjGyf7QMvhNzgtXEtrkFa6PpYAxNEiYPjiSQOo=",
         "owner": "tioan",
         "repo": "nix-proxmark5",
-        "rev": "3629be07b1332f0248c9a71b0cf7d5e0d8bdc6e3",
+        "rev": "0a697df701c38fb4f6f65efd2766c14da9e23d2e",
         "type": "github"
       },
       "original": {
         "owner": "tioan",
-        "ref": "v0.2.1",
+        "ref": "v0.2.2",
         "repo": "nix-proxmark5",
         "type": "github"
       }
