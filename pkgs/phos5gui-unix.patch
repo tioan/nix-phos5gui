@@ -385,6 +385,21 @@ index 2fac64d..0a52dab 100644
      #[test]
      fn fpga_bitstream_frame_empty_payload() {
          let frame = build_fpga_bitstream_frame(&[]);
+diff --git a/src/components/layout/MainLayoutShell.tsx b/src/components/layout/MainLayoutShell.tsx
+index cf2d02d..33d95ef 100644
+--- a/src/components/layout/MainLayoutShell.tsx
++++ b/src/components/layout/MainLayoutShell.tsx
+@@ -60,7 +60,9 @@ export function MainLayoutShell() {
+   }, [wizard.detect, wizard.isLoading, wizard.context.port, wizard.context.errorMessage]);
+ 
+   // Determine whether the connected device is a PM5.
+-  const isPm5 = wizard.context.model ? String(wizard.context.model).toUpperCase().includes('PM5') : false;
++  // The client reports the model as "Proxmark5", which does not contain "PM5".
++  const modelUpper = wizard.context.model ? String(wizard.context.model).toUpperCase() : '';
++  const isPm5 = modelUpper.includes('PM5') || modelUpper.includes('PROXMARK5');
+ 
+   // Derive PM5 feature gating from the version-match status.
+   const featureSet: UiFeatureSet = useMemo(
 diff --git a/src/components/modals/VersionMismatchModal.tsx b/src/components/modals/VersionMismatchModal.tsx
 index 67a07d6..dae7a37 100644
 --- a/src/components/modals/VersionMismatchModal.tsx
