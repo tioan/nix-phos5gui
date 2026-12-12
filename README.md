@@ -63,10 +63,19 @@ The GUI expects a PM5 with `CAPABILITIES_VERSION` 13 (`hw version`). If the PM5 
 
 `pkgs/phos5gui-tcp-transport.patch`, to reach a PM5 BWM over Wi-Fi (not yet tested on hardware):
 
-- accepts `tcp:<host>:<port>` as a port, next to the USB serial ports, for the `proxmark3` client and for the GUI's own NG queries (the BWM listens on port 18888);
-- `PHOSPHOR_TCP_PORTS` (comma or space separated) adds `tcp:` ports to the ones device detection tries, first in line;
+- accepts `tcp:<host>:<port>` as a port, next to the USB serial ports, for the `proxmark3` client and for the GUI's own NG queries;
+- adds `tcp:` ports to the ones device detection tries, first in line, from `PHOSPHOR_TCP_PORTS` and from the file `$XDG_CONFIG_HOME/phos5gui/tcp-ports` (else `~/.config/phos5gui/tcp-ports`). Both take commas or whitespace as separators, the file also allows `#` comments, and both are merged. The file is for starts from Finder or Spotlight, which have no wrapper and no environment. macOS uses `~/.config` too, not `~/Library/Application Support`, so one path works everywhere and no extra crate is needed. The GUI has no field to type a port: its connect step only offers what detection found, so one of these two sources is required. Example:
+
+  ```sh
+  mkdir -p ~/.config/phos5gui
+  echo 'tcp:192.168.1.77:18888' > ~/.config/phos5gui/tcp-ports
+  ```
+
+- skips a `tcp:` candidate that does not accept a connection within 1.5 s, so a switched-off BWM costs one short wait per scan instead of the full tripled detect timeout (about 9 s);
 - timeouts are three times longer on `tcp:` links;
 - firmware, bootrom and FPGA flashing is refused unless the PM5 is connected over USB.
+
+Port 18888 is the default of `hw bwm wifi --port`: the client sends it to the BWM as the TCP listen port (`client/src/cmdbwm.c:304` and `:344-345`, proxmark3 `8a2ea65`, the revision pinned through nix-proxmark5), and the docs name it as the listen default (`doc/md/PM5_Start_Here/PM5-BWM-USAGE.md:344`, `:361`). The BWM firmware ships as a binary and nothing here has been measured on a device, so treat it as documented, not confirmed on hardware. If the BWM was set up with another `--port`, use that one in `tcp-ports`.
 
 `tauri.conf.json` is changed at build time: no Windows sidecar and DLLs, only the firmware tree and the capabilities manifest as resources.
 

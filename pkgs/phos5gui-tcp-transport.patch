@@ -119,7 +119,7 @@ index fc20dee..b9a458f 100644
      if variant != "standard" && variant != "bwm" {
          return Err(AppError::CommandFailed(format!(
 diff --git a/src-tauri/src/pm3/connection.rs b/src-tauri/src/pm3/connection.rs
-index b4f0221..8b8ee94 100644
+index b4f0221..4de9d47 100644
 --- a/src-tauri/src/pm3/connection.rs
 +++ b/src-tauri/src/pm3/connection.rs
 @@ -18,6 +18,7 @@ use crate::pm3::output_parser::strip_ansi;
@@ -206,7 +206,22 @@ index b4f0221..8b8ee94 100644
      emit_output(app, &format!("pm3 --> {}", cmd), false);
  
      // Serialise this port with direct serial queries and one-shot command
-@@ -1526,10 +1532,11 @@ pub async fn detect_device(app: &AppHandle) -> Result<(String, String, String),
+@@ -1454,6 +1460,14 @@ pub async fn detect_device(app: &AppHandle) -> Result<(String, String, String),
+     for port in &candidates {
+         emit_output(app, &format!("[=] Knocking on {}...", port), false);
+ 
++        // A switched-off BWM drops packets instead of refusing them, so the
++        // full probe would burn the tripled detect timeout on every scan.
++        // Skip an unreachable `tcp:` candidate after a short connect attempt.
++        if !network_port_reachable(port).await {
++            emit_output(app, &format!("[-] {} -- not reachable", port), false);
++            continue;
++        }
++
+         match probe_port(app, port).await {
+             Ok(output) => {
+                 if let Some((model, firmware)) = parse_hw_version(&output) {
+@@ -1526,10 +1540,11 @@ pub async fn detect_device(app: &AppHandle) -> Result<(String, String, String),
  /// Uses DETECT_TIMEOUT (3s) instead of the full PM3_COMMAND_TIMEOUT (30s)
  /// so scanning 40 COM ports completes quickly.
  async fn probe_port(app: &AppHandle, port: &str) -> Result<String, AppError> {
@@ -219,7 +234,7 @@ index b4f0221..8b8ee94 100644
  
      let scope_names = pm3_scope_names();
      let mut first_spawn_error: Option<AppError> = None;
-@@ -1541,7 +1548,7 @@ async fn probe_port(app: &AppHandle, port: &str) -> Result<String, AppError> {
+@@ -1541,7 +1556,7 @@ async fn probe_port(app: &AppHandle, port: &str) -> Result<String, AppError> {
              .args(["-p", port, "-f", "-c", "hw version"])
              .output();
  
@@ -228,7 +243,7 @@ index b4f0221..8b8ee94 100644
              Err(_) => {
                  // Port timed out -- likely no device. Skip to next port.
                  return Err(AppError::Timeout(format!(
-@@ -1635,10 +1642,11 @@ pub async fn probe_device_with_fallback(
+@@ -1635,10 +1650,11 @@ pub async fn probe_device_with_fallback(
          }
      }
  
@@ -241,7 +256,7 @@ index b4f0221..8b8ee94 100644
  
      let scope_names = pm3_scope_names();
      let mut first_spawn_error: Option<AppError> = None;
-@@ -1650,7 +1658,7 @@ pub async fn probe_device_with_fallback(
+@@ -1650,7 +1666,7 @@ pub async fn probe_device_with_fallback(
              .args(["-p", port, "-f", "-c", "hw version"])
              .output();
  
@@ -250,7 +265,31 @@ index b4f0221..8b8ee94 100644
              Err(_) => {
                  return Err(AppError::Timeout(format!(
                      "Port {} timed out during Layer 2 probe",
-@@ -1742,12 +1750,23 @@ fn build_port_candidates() -> Vec<String> {
+@@ -1725,6 +1741,23 @@ pub async fn probe_device_with_fallback(
+     }))
+ }
+ 
++/// Fast reachability gate for `tcp:` candidates (USB ports always pass).
++/// Name resolution is not covered by the connect timeout, so the whole check
++/// is bounded here as well.
++async fn network_port_reachable(port: &str) -> bool {
++    if !transport::is_network_port(port) {
++        return true;
++    }
++    let owned = port.to_string();
++    let check = tokio::task::spawn_blocking(move || {
++        transport::is_reachable(&owned, transport::REACHABILITY_TIMEOUT)
++    });
++    matches!(
++        timeout(transport::REACHABILITY_TIMEOUT * 2, check).await,
++        Ok(Ok(true))
++    )
++}
++
+ fn build_port_candidates() -> Vec<String> {
+     // Get available ports from serialport and score them
+     let mut scored = Vec::new();
+@@ -1742,12 +1775,23 @@ fn build_port_candidates() -> Vec<String> {
          scored = build_fallback_candidates();
      }
  
@@ -585,10 +624,10 @@ index 2fac64d..e8cec71 100644
  }
 diff --git a/src-tauri/src/probe/transport.rs b/src-tauri/src/probe/transport.rs
 new file mode 100644
-index 0000000..49ef6a6
+index 0000000..dba9c21
 --- /dev/null
 +++ b/src-tauri/src/probe/transport.rs
-@@ -0,0 +1,348 @@
+@@ -0,0 +1,468 @@
 +//! Transport selection for direct NG access: USB serial or `tcp:<host>:<port>`.
 +//!
 +//! The PM5 BWM serves the same NG protocol over Wi-Fi (TCP, default port 18888)
@@ -599,6 +638,7 @@ index 0000000..49ef6a6
 +
 +use std::io::{Read, Write};
 +use std::net::{TcpStream, ToSocketAddrs};
++use std::path::PathBuf;
 +use std::sync::LazyLock;
 +use std::time::Duration;
 +
@@ -628,6 +668,16 @@ index 0000000..49ef6a6
 +/// separated by commas or whitespace. Network devices cannot be enumerated
 +/// like serial ports, so detection needs to be told where to look.
 +pub const TCP_PORTS_ENV: &str = "PHOSPHOR_TCP_PORTS";
++
++/// Config file with the same list, relative to the config directory. An app
++/// started from Finder, Spotlight or a desktop launcher has no wrapper script
++/// and no environment, so the variable alone would be unusable there.
++const TCP_PORTS_FILE: &str = "phos5gui/tcp-ports";
++
++/// How long the reachability check waits before a `tcp:` candidate is skipped.
++/// A powered-off BWM drops the SYN instead of refusing it, so without this the
++/// full (tripled) detect timeout would be spent on every scan.
++pub const REACHABILITY_TIMEOUT: Duration = Duration::from_millis(1500);
 +
 +/// What a port string refers to.
 +#[derive(Debug, Clone, PartialEq, Eq)]
@@ -744,11 +794,66 @@ index 0000000..49ef6a6
 +    out
 +}
 +
-+/// `tcp:` ports configured through `PHOSPHOR_TCP_PORTS`, for the port picker.
++/// Path of the `tcp-ports` file: `$XDG_CONFIG_HOME/phos5gui/tcp-ports`, else
++/// `$HOME/.config/phos5gui/tcp-ports`. macOS uses the same `~/.config` layout
++/// (not `~/Library/Application Support`), so one documented path works on
++/// every Unix and no extra crate is needed to look up platform directories.
++/// A relative `XDG_CONFIG_HOME` is ignored, as the XDG spec demands.
++pub fn tcp_ports_file_path(xdg_config_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
++    let base = match xdg_config_home.filter(|v| PathBuf::from(v).is_absolute()) {
++        Some(dir) => PathBuf::from(dir),
++        None => PathBuf::from(home.filter(|v| !v.is_empty())?).join(".config"),
++    };
++    Some(base.join(TCP_PORTS_FILE))
++}
++
++/// Drop `#` comments (to the end of the line) so the file can explain itself.
++fn strip_comments(text: &str) -> String {
++    text.lines()
++        .map(|line| line.split('#').next().unwrap_or(""))
++        .collect::<Vec<_>>()
++        .join("\n")
++}
++
++/// Combine the environment value and the file content into one list.
++/// The environment comes first, so it wins the order when both name a port.
++pub fn merge_tcp_port_sources(env: Option<&str>, file: Option<&str>) -> Vec<String> {
++    let mut all = String::new();
++    if let Some(env) = env {
++        all.push_str(env);
++    }
++    all.push('\n');
++    if let Some(file) = file {
++        all.push_str(&strip_comments(file));
++    }
++    parse_tcp_port_list(&all)
++}
++
++/// `tcp:` ports configured through `PHOSPHOR_TCP_PORTS` and the `tcp-ports`
++/// file, for the port picker. A missing or unreadable file is not an error.
 +pub fn configured_tcp_ports() -> Vec<String> {
-+    std::env::var(TCP_PORTS_ENV)
-+        .map(|v| parse_tcp_port_list(&v))
-+        .unwrap_or_default()
++    let env = std::env::var(TCP_PORTS_ENV).ok();
++    let file = tcp_ports_file_path(
++        std::env::var("XDG_CONFIG_HOME").ok().as_deref(),
++        std::env::var("HOME").ok().as_deref(),
++    )
++    .and_then(|path| std::fs::read_to_string(path).ok());
++    merge_tcp_port_sources(env.as_deref(), file.as_deref())
++}
++
++/// Quick check whether a `tcp:` endpoint accepts connections at all. Other
++/// ports (USB) are reported reachable: they have no network to wait for.
++///
++/// Blocking: resolving a name can take longer than `timeout`, so async callers
++/// run it through `spawn_blocking` and bound it themselves.
++pub fn is_reachable(port: &str, timeout: Duration) -> bool {
++    let Some((host, number)) = parse_tcp_port(port) else {
++        return true;
++    };
++    let Ok(mut addrs) = (host.as_str(), number).to_socket_addrs() else {
++        return false;
++    };
++    addrs.any(|addr| TcpStream::connect_timeout(&addr, timeout).is_ok())
 +}
 +
 +/// A byte stream carrying NG frames, independent of what is behind it.
@@ -935,5 +1040,59 @@ index 0000000..49ef6a6
 +            .err()
 +            .expect("connection must fail");
 +        assert!(err.to_string().contains("Failed to connect to 127.0.0.1"));
++    }
++
++    #[test]
++    fn tcp_ports_file_follows_xdg_then_home() {
++        let p = |x, h| tcp_ports_file_path(x, h).map(|p| p.to_string_lossy().into_owned());
++        assert_eq!(
++            p(Some("/cfg"), Some("/home/u")).as_deref(),
++            Some("/cfg/phos5gui/tcp-ports")
++        );
++        assert_eq!(
++            p(None, Some("/home/u")).as_deref(),
++            Some("/home/u/.config/phos5gui/tcp-ports")
++        );
++        // A relative XDG_CONFIG_HOME is invalid and falls back to HOME.
++        assert_eq!(
++            p(Some("rel"), Some("/home/u")).as_deref(),
++            Some("/home/u/.config/phos5gui/tcp-ports")
++        );
++        assert_eq!(p(Some(""), Some("/Users/u")).as_deref(), Some("/Users/u/.config/phos5gui/tcp-ports"));
++        assert_eq!(p(None, None), None);
++        assert_eq!(p(None, Some("")), None);
++    }
++
++    #[test]
++    fn tcp_ports_file_allows_comments_and_merges_with_env() {
++        let file = "# my BWM\ntcp:192.168.1.77:18888  # kitchen\n\ntcp:pm5-lab.local:9000\nbogus\n";
++        assert_eq!(
++            merge_tcp_port_sources(None, Some(file)),
++            vec!["tcp:192.168.1.77:18888", "tcp:pm5-lab.local:9000"]
++        );
++        // Environment first; the same endpoint in both places is kept once.
++        assert_eq!(
++            merge_tcp_port_sources(Some("tcp:PM5-LAB.local:9000"), Some(file)),
++            vec![
++                "tcp:PM5-LAB.local:9000",
++                "tcp:192.168.1.77:18888",
++            ]
++        );
++        assert!(merge_tcp_port_sources(None, None).is_empty());
++    }
++
++    #[test]
++    fn reachability_check_tells_a_listener_from_a_closed_port() {
++        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
++        let open = format!("tcp:127.0.0.1:{}", listener.local_addr().unwrap().port());
++        assert!(is_reachable(&open, Duration::from_millis(500)));
++
++        let closed = {
++            let l = TcpListener::bind("127.0.0.1:0").unwrap();
++            format!("tcp:127.0.0.1:{}", l.local_addr().unwrap().port())
++        };
++        assert!(!is_reachable(&closed, Duration::from_millis(500)));
++        // USB ports have nothing to check.
++        assert!(is_reachable("/dev/ttyACM0", Duration::from_millis(500)));
 +    }
 +}
