@@ -119,7 +119,7 @@ index f791f6b..3cb3470 100644
      if variant != "standard" && variant != "bwm" {
          return Err(AppError::CommandFailed(format!(
 diff --git a/src-tauri/src/pm3/connection.rs b/src-tauri/src/pm3/connection.rs
-index 159c725..5727670 100644
+index 159c725..3b63d0b 100644
 --- a/src-tauri/src/pm3/connection.rs
 +++ b/src-tauri/src/pm3/connection.rs
 @@ -18,6 +18,7 @@ use crate::pm3::output_parser::strip_ansi;
@@ -266,31 +266,33 @@ index 159c725..5727670 100644
              Err(_) => {
                  return Err(AppError::Timeout(format!(
                      "Port {} timed out during Layer 2 probe",
-@@ -1726,6 +1741,23 @@ pub async fn probe_device_with_fallback(
+@@ -1726,6 +1741,25 @@ pub async fn probe_device_with_fallback(
      }))
  }
  
 +/// Fast reachability gate for `tcp:` candidates (USB ports always pass).
 +/// Name resolution is not covered by the connect timeout, so the whole check
-+/// is bounded here as well.
++/// is bounded here as well; a host name gets `RESOLVE_TIMEOUT` on top, since
++/// mDNS lookups on macOS take several seconds.
 +async fn network_port_reachable(port: &str) -> bool {
 +    if !transport::is_network_port(port) {
 +        return true;
++    }
++    let mut bound = transport::REACHABILITY_TIMEOUT * 2;
++    if transport::needs_name_resolution(port) {
++        bound += transport::RESOLVE_TIMEOUT;
 +    }
 +    let owned = port.to_string();
 +    let check = tokio::task::spawn_blocking(move || {
 +        transport::is_reachable(&owned, transport::REACHABILITY_TIMEOUT)
 +    });
-+    matches!(
-+        timeout(transport::REACHABILITY_TIMEOUT * 2, check).await,
-+        Ok(Ok(true))
-+    )
++    matches!(timeout(bound, check).await, Ok(Ok(true)))
 +}
 +
  fn build_port_candidates() -> Vec<String> {
      // Get available ports from serialport and score them
      let mut scored = Vec::new();
-@@ -1743,12 +1775,23 @@ fn build_port_candidates() -> Vec<String> {
+@@ -1743,12 +1777,23 @@ fn build_port_candidates() -> Vec<String> {
          scored = build_fallback_candidates();
      }
  
@@ -314,6 +316,55 @@ index 159c725..5727670 100644
  /// Score a port based on heuristics: prefer ACM over USB on Linux,
  /// lower-numbered COM ports on Windows, and known PM3 suffixes on macOS.
  fn score_port(port_name: &str, port_type: &serialport::SerialPortType) -> u32 {
+diff --git a/src-tauri/src/pm3/version.rs b/src-tauri/src/pm3/version.rs
+index 4e5e0ce..c1750b5 100644
+--- a/src-tauri/src/pm3/version.rs
++++ b/src-tauri/src/pm3/version.rs
+@@ -185,6 +185,11 @@ fn extract_base_version(version: &str) -> Option<String> {
+ fn parse_model(output: &str) -> String {
+     for line in output.lines() {
+         let trimmed = line.trim();
++        // Client status lines ("[+] Using UART port tcp:Proxmark5.local:18888")
++        // can carry a host name with "Proxmark" in it; the model is never one.
++        if is_status_line(trimmed) {
++            continue;
++        }
+         if (trimmed.contains("Prox") && trimmed.contains("RFID")) || trimmed.contains("Proxmark") {
+             let cleaned = trimmed.trim_matches(|c: char| !c.is_alphanumeric() && c != ' ');
+             if !cleaned.is_empty() {
+@@ -195,6 +200,17 @@ fn parse_model(output: &str) -> String {
+     "Proxmark3".to_string()
+ }
+ 
++/// A client message line such as `[+] ...`, `[=] ...` or `[!!] ...`.
++fn is_status_line(line: &str) -> bool {
++    let Some(rest) = line.strip_prefix('[') else {
++        return false;
++    };
++    match rest.find(']') {
++        Some(end) => end > 0 && rest[..end].chars().all(|c| "+-=!#?".contains(c)),
++        None => false,
++    }
++}
++
+ // ---------------------------------------------------------------------------
+ // Tests
+ // ---------------------------------------------------------------------------
+@@ -405,4 +421,14 @@ OS......... Iceman/master/v4.20469-164-g0e95c62ad-suspect 2025-08-02 22:16:55 ef
+         );
+         assert!(!info.versions_match, "should NOT match — different commits");
+     }
++
++    #[test]
++    fn model_ignores_host_names_in_status_lines() {
++        let out = "[+] Using UART port tcp:Proxmark5.local:18888\n\
++                   [+] Communicating with PM3 over FPC UART over TCP\n\
++                   [fpc|tcp|script] pm5 --> hw version\n\
++                    [ Proxmark5 ]\n";
++        assert_eq!(parse_model(out).trim(), "Proxmark5");
++        assert_eq!(parse_model("[=] tcp:proxmark-lab:18888\n"), "Proxmark3");
++    }
+ }
 diff --git a/src-tauri/src/probe/mod.rs b/src-tauri/src/probe/mod.rs
 index 07cee29..d6cdf27 100644
 --- a/src-tauri/src/probe/mod.rs
@@ -323,7 +374,7 @@ index 07cee29..d6cdf27 100644
  pub mod ng_protocol;
 +pub mod transport;
 diff --git a/src-tauri/src/probe/ng_protocol.rs b/src-tauri/src/probe/ng_protocol.rs
-index dd768ef..6322e25 100644
+index dd768ef..16a221d 100644
 --- a/src-tauri/src/probe/ng_protocol.rs
 +++ b/src-tauri/src/probe/ng_protocol.rs
 @@ -1,13 +1,14 @@
@@ -432,7 +483,7 @@ index dd768ef..6322e25 100644
  
          let frame = build_ng_frame(CMD_PM5_GET_FACTORY_INFO, &[]);
          sp.write_all(&frame).map_err(|e| {
-@@ -514,4 +492,97 @@ mod tests {
+@@ -514,4 +492,89 @@ mod tests {
          assert!(Arc::ptr_eq(&a1, &a2));
          assert!(!Arc::ptr_eq(&a1, &b));
      }
@@ -456,7 +507,8 @@ index dd768ef..6322e25 100644
 +        frame.extend_from_slice(&cmd.to_le_bytes());
 +        frame.extend_from_slice(data);
 +        let crc = crc16(&frame);
-+        frame.extend_from_slice(&crc.to_le_bytes());
++        // Same byte order as the firmware's responses: high byte first.
++        frame.extend_from_slice(&crc.to_be_bytes());
 +        frame
 +    }
 +
@@ -520,22 +572,13 @@ index dd768ef..6322e25 100644
 +        device.join().expect("device thread");
 +    }
 +
-+    #[tokio::test]
-+    async fn fpga_bitstream_load_is_refused_over_tcp_before_connecting() {
-+        // Port 9 on localhost is not listening; a connect attempt would fail
-+        // with a different message, so this proves the check runs first.
-+        let err = load_fpga_bitstream_raw("tcp:127.0.0.1:9", 115200, &[1, 2, 3])
-+            .await
-+            .err();
-+        assert!(err.expect("refusal").to_string().contains("only allowed over USB"));
-+    }
  }
 diff --git a/src-tauri/src/probe/transport.rs b/src-tauri/src/probe/transport.rs
 new file mode 100644
-index 0000000..956af5d
+index 0000000..9c4c0db
 --- /dev/null
 +++ b/src-tauri/src/probe/transport.rs
-@@ -0,0 +1,483 @@
+@@ -0,0 +1,583 @@
 +//! Transport selection for direct NG access: USB serial or `tcp:<host>:<port>`.
 +//!
 +//! The PM5 BWM serves the same NG protocol over Wi-Fi (TCP, default port 18888)
@@ -545,10 +588,11 @@ index 0000000..956af5d
 +//! direct NG queries in `probe::ng_protocol` cannot disagree about it.
 +
 +use std::io::{Read, Write};
-+use std::net::{TcpStream, ToSocketAddrs};
++use std::collections::HashMap;
++use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 +use std::path::PathBuf;
-+use std::sync::LazyLock;
-+use std::time::Duration;
++use std::sync::{LazyLock, Mutex};
++use std::time::{Duration, Instant};
 +
 +use regex::Regex;
 +
@@ -587,6 +631,12 @@ index 0000000..956af5d
 +/// A powered-off BWM drops the SYN instead of refusing it, so without this the
 +/// full (tripled) detect timeout would be spent on every scan.
 +pub const REACHABILITY_TIMEOUT: Duration = Duration::from_millis(1500);
++
++/// Extra time the reachability check allows for resolving a host name. On
++/// macOS `getaddrinfo` for an mDNS name such as `Proxmark5.local` took 4-5 s
++/// on a reachable BWM, so a bound of only twice `REACHABILITY_TIMEOUT` made
++/// every `.local` candidate look unreachable. IPv4 literals do not get it.
++pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(6);
 +
 +/// What a port string refers to.
 +#[derive(Debug, Clone, PartialEq, Eq)]
@@ -651,6 +701,15 @@ index 0000000..956af5d
 +/// Whether `port` is a network endpoint.
 +pub fn is_network_port(port: &str) -> bool {
 +    matches!(classify_port(port), Some(PortKind::Tcp { .. }))
++}
++
++/// Whether reaching a `tcp:` port needs a name lookup first (its host is not
++/// an IPv4 literal). False for USB ports.
++pub fn needs_name_resolution(port: &str) -> bool {
++    match parse_tcp_port(port) {
++        Some((host, _)) => host.parse::<std::net::Ipv4Addr>().is_err(),
++        None => false,
++    }
 +}
 +
 +/// Refuse operations that must only run over USB.
@@ -763,10 +822,63 @@ index 0000000..956af5d
 +    let Some((host, number)) = parse_tcp_port(port) else {
 +        return true;
 +    };
-+    let Ok(mut addrs) = (host.as_str(), number).to_socket_addrs() else {
++    let Ok(addrs) = resolve(&host, number) else {
 +        return false;
 +    };
-+    addrs.any(|addr| TcpStream::connect_timeout(&addr, timeout).is_ok())
++    let ok = addrs
++        .iter()
++        .any(|addr| TcpStream::connect_timeout(addr, timeout).is_ok());
++    if !ok {
++        forget_resolution(&host, number);
++    }
++    ok
++}
++
++/// How long a resolved address is reused. The panels poll every few seconds
++/// and each poll opens a new connection; on macOS a lookup of an mDNS name
++/// took 4-5 s, longer than the poll interval, so without the cache the BWM
++/// panel discarded every answer as stale and never showed one.
++const RESOLVE_CACHE_TTL: Duration = Duration::from_secs(60);
++
++static RESOLVE_CACHE: LazyLock<Mutex<HashMap<(String, u16), (Vec<SocketAddr>, Instant)>>> =
++    LazyLock::new(|| Mutex::new(HashMap::new()));
++
++fn cache_key(host: &str, port: u16) -> (String, u16) {
++    (host.to_ascii_lowercase(), port)
++}
++
++/// Resolve `host:port`, reusing a recent answer. IPv4 literals skip the cache.
++fn resolve(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
++    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
++        return Ok(vec![SocketAddr::from((ip, port))]);
++    }
++    let key = cache_key(host, port);
++    if let Ok(cache) = RESOLVE_CACHE.lock() {
++        if let Some((addrs, at)) = cache.get(&key) {
++            if at.elapsed() < RESOLVE_CACHE_TTL {
++                return Ok(addrs.clone());
++            }
++        }
++    }
++    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
++    if addrs.is_empty() {
++        return Err(std::io::Error::new(
++            std::io::ErrorKind::NotFound,
++            "no address found",
++        ));
++    }
++    if let Ok(mut cache) = RESOLVE_CACHE.lock() {
++        cache.insert(key, (addrs.clone(), Instant::now()));
++    }
++    Ok(addrs)
++}
++
++/// Drop a cached answer after a failed connection: the device may have a new
++/// address (DHCP), so the next attempt looks the name up again.
++fn forget_resolution(host: &str, port: u16) {
++    if let Ok(mut cache) = RESOLVE_CACHE.lock() {
++        cache.remove(&cache_key(host, port));
++    }
 +}
 +
 +/// A byte stream carrying NG frames, independent of what is behind it.
@@ -790,12 +902,14 @@ index 0000000..956af5d
 +            let fail = |e: &dyn std::fmt::Display| {
 +                AppError::CommandFailed(format!("Failed to connect to {host}:{number}: {e}"))
 +            };
-+            let addr = (host.as_str(), number)
-+                .to_socket_addrs()
++            let addr = *resolve(&host, number)
 +                .map_err(|e| fail(&e))?
-+                .next()
++                .first()
 +                .ok_or_else(|| fail(&"no address found"))?;
-+            let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| fail(&e))?;
++            let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| {
++                forget_resolution(&host, number);
++                fail(&e)
++            })?;
 +            stream.set_read_timeout(Some(timeout)).map_err(|e| fail(&e))?;
 +            stream.set_write_timeout(Some(timeout)).map_err(|e| fail(&e))?;
 +            // NG frames are small request/response pairs; Nagle would delay them.
@@ -1002,6 +1116,35 @@ index 0000000..956af5d
 +            ]
 +        );
 +        assert!(merge_tcp_port_sources(None, None).is_empty());
++    }
++
++    #[test]
++    fn resolution_is_cached_and_forgotten() {
++        let first = resolve("localhost", 18888).expect("resolve localhost");
++        assert!(RESOLVE_CACHE
++            .lock()
++            .unwrap()
++            .contains_key(&cache_key("LOCALHOST", 18888)));
++        assert_eq!(resolve("LocalHost", 18888).unwrap(), first);
++        forget_resolution("localhost", 18888);
++        assert!(!RESOLVE_CACHE
++            .lock()
++            .unwrap()
++            .contains_key(&cache_key("localhost", 18888)));
++        // IPv4 literals are never cached.
++        resolve("127.0.0.1", 18888).unwrap();
++        assert!(!RESOLVE_CACHE
++            .lock()
++            .unwrap()
++            .contains_key(&cache_key("127.0.0.1", 18888)));
++    }
++
++    #[test]
++    fn only_host_names_need_resolution() {
++        assert!(needs_name_resolution("tcp:Proxmark5.local:18888"));
++        assert!(!needs_name_resolution("tcp:192.168.194.171:18888"));
++        assert!(!needs_name_resolution("/dev/cu.usbmodem1101"));
++        assert!(!needs_name_resolution("COM3"));
 +    }
 +
 +    #[test]

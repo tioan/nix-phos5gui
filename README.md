@@ -85,7 +85,7 @@ The GUI expects a PM5 with `CAPABILITIES_VERSION` 13 (`hw version`). If the PM5 
 - PM5 panels use the firmware's real commands and structs: BWM battery (`bwm_battery_info_t`), CEP (`cep_status_t`), factory info (`CMD_EEPROM_FACTORY_INFO_READ`), RGB colour (`CMD_PM5_RGB_SET`). FPGA status, RGB read-back, power rails and antenna telemetry have no firmware command; their panels say so and send nothing. Upstream used opcodes there that belong to other firmware commands (for example `CMD_FPGA_BITSTREAM_CONFIG_START`, `CMD_PM5_POWERSAVE`, `CMD_ANT_CONTROL_WRITE`);
 - the PM5 provisioning flow writes the FPGA image with `hw fpga config -f fpga_pm5` and checks it with `hw version`, instead of sending the whole image in one frame.
 
-`pkgs/phos5gui-tcp-transport.patch`, to reach a PM5 BWM over Wi-Fi (not yet tested on hardware):
+`pkgs/phos5gui-tcp-transport.patch`, to reach a PM5 BWM over Wi-Fi (tested on a PM5 with BWM from macOS, 2026-12-12):
 
 - accepts `tcp:<host>:<port>` as a port, next to the USB serial ports, for the `proxmark3` client and for the GUI's own NG queries;
 - adds `tcp:` ports to the ones device detection tries, first in line, from `PHOSPHOR_TCP_PORTS` and from the file `$XDG_CONFIG_HOME/phos5gui/tcp-ports` (else `~/.config/phos5gui/tcp-ports`). Both take commas or whitespace as separators, the file also allows `#` comments, and both are merged. The file is for starts from Finder or Spotlight, which have no wrapper and no environment. macOS uses `~/.config` too, not `~/Library/Application Support`, so one path works everywhere and no extra crate is needed. As the XDG spec requires, an empty or relative `XDG_CONFIG_HOME` counts as unset; a relative `HOME` means no file is read, so the working directory never decides where it is looked up. The GUI has no field to type a port: its connect step only offers what detection found, so one of these two sources is required. Example:
@@ -95,11 +95,11 @@ The GUI expects a PM5 with `CAPABILITIES_VERSION` 13 (`hw version`). If the PM5 
   echo 'tcp:192.168.1.77:18888' > ~/.config/phos5gui/tcp-ports
   ```
 
-- skips a `tcp:` candidate that does not accept a connection within 1.5 s, so a switched-off BWM costs one short wait per scan instead of the full tripled detect timeout (about 9 s);
+- skips a `tcp:` candidate that does not accept a connection within 1.5 s, so a switched-off BWM costs one short wait per scan instead of the full tripled detect timeout (about 9 s); a host name such as `Proxmark5.local` gets up to 6 s more for the lookup, because macOS took 4-5 s to resolve the BWM's mDNS name. The GUI keeps a resolved address for 60 s (and looks it up again after a failed connection), so the panels' polls are not slowed down; every `proxmark3` call still resolves the name itself, so an IP address is faster where it is fixed;
 - timeouts are three times longer on `tcp:` links;
 - firmware, bootrom and FPGA flashing is refused unless the PM5 is connected over USB.
 
-Port 18888 is the default of `hw bwm wifi --port`: the client sends it to the BWM as the TCP listen port (`client/src/cmdbwm.c:304` and `:344-345`, proxmark3 `8a2ea65`, the revision pinned through nix-proxmark5), and the docs name it as the listen default (`doc/md/PM5_Start_Here/PM5-BWM-USAGE.md:344`, `:361`). The BWM firmware ships as a binary and nothing here has been measured on a device, so treat it as documented, not confirmed on hardware. If the BWM was set up with another `--port`, use that one in `tcp-ports`.
+Port 18888 is the default of `hw bwm wifi --port`: the client sends it to the BWM as the TCP listen port (`client/src/cmdbwm.c:304` and `:344-345`, proxmark3 `8a2ea65`, the revision pinned through nix-proxmark5), and the docs name it as the listen default (`doc/md/PM5_Start_Here/PM5-BWM-USAGE.md:344`, `:361`). A PM5 with BWM answered on 18888 in a test on 2026-12-12. If the BWM was set up with another `--port`, use that one in `tcp-ports`.
 
 `tauri.conf.json` is changed at build time: no Windows sidecar and DLLs, only the chosen firmware and the capabilities manifest as resources. The FPGA image comes from the client's own resources.
 
