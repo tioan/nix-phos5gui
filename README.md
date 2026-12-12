@@ -2,17 +2,17 @@
 
 [Phos5GUI](https://github.com/Dysonian-Lab/Phos5GUI) (Phosphor) for Nix: the Proxmark5 desktop GUI for identifying, emulating and cloning LF/HF cards, built from source with Tauri.
 
-Upstream ships only a Windows build, with a patched `proxmark3.exe`, its DLLs and prebuilt firmware in the repository. This flake uses none of that. The GUI drives `proxmark3` from [nix-proxmark5](https://github.com/tioan/nix-proxmark5)'s `proxmark3-pm5`, and the firmware it offers to flash is built from the same proxmark3 commit, once per PM5 variant (standard and BWM). Client and firmware always match.
+Upstream ships only a Windows build, with a patched `proxmark3.exe`, its DLLs and prebuilt firmware in the repository. This flake uses none of that. The GUI drives `proxmark3` from [nix-proxmark5](https://github.com/tioan/nix-proxmark5)'s `proxmark3-pm5`, and the firmware it offers to flash is built from the same proxmark3 commit, for the PM5 variants you choose (standard and BWM by default). Client and firmware always match.
 
 | Output | What it is |
 |---|---|
-| `packages.<system>.phos5gui` | `phosphor`, the GUI, with `proxmark3-pm5` on its PATH and matching firmware for both variants |
+| `packages.<system>.phos5gui` | `phosphor`, the GUI, with `proxmark3-pm5` and matching firmware (see [Firmware](#firmware)) |
 | `packages.<system>.default` | `phos5gui` |
 | `apps.<system>.default` | starts the GUI |
 | `overlays.default` | `pkgs.phos5gui` and `pkgs.proxmark3-pm5`, built against your nixpkgs |
 | `nixosModules.default` | `programs.phos5gui`: the GUI, the proxmark3 udev rules and group `dialout` for the users you name |
 
-Systems: `x86_64-linux`, `aarch64-linux`, `aarch64-darwin`. Tested on x86_64-linux and aarch64-darwin: it builds, `nix flake check` passes and the GUI window comes up (without a PM5 attached). aarch64-linux evaluates but has not been built yet.
+Systems: `x86_64-linux`, `aarch64-linux`, `aarch64-darwin`. Tested on aarch64-darwin with a PM5 (BWM): the app finds it from Finder and from `phosphor`. On x86_64-linux the package builds, `nix flake check` passes and the client talks to a PM5 on `/dev/ttyACM0`; the GUI's own device detection has not been tried on a Linux desktop yet. aarch64-linux evaluates but has not been built.
 
 ## Use
 
@@ -31,6 +31,7 @@ imports = [ inputs.phos5gui.nixosModules.default ];
 programs.phos5gui = {
   enable = true;
   users = [ "alice" ];   # added to group dialout for /dev/ttyACM*
+  # firmwareVariants = [ "bwm" ];   # see Firmware
 };
 ```
 
@@ -46,22 +47,38 @@ If you already use nix-proxmark5, let both share one client: `inputs.phos5gui.in
 
 - Logs: `$XDG_STATE_HOME/phos5gui/logs` (`~/.local/state/phos5gui/logs`), override with `PHOSPHOR_LOG_DIR`.
 - Dumps: `$XDG_STATE_HOME/phos5gui/dumps`, override with `PHOSPHOR_DUMPS_DIR`.
-- Card history (SQLite): `~/.local/share/com.phosphor.app` on Linux, `~/Library/Application Support/com.phosphor.app` on macOS.
+- Card history (SQLite): `$XDG_DATA_HOME/phos5gui` (`~/.local/share/phos5gui`), on macOS too. A database from an earlier version in `~/Library/Application Support/com.phosphor.app` or `~/.local/share/com.phosphor.app` is copied over once.
 
-On macOS, start the GUI with `phosphor` (or `nix run`), not by double-clicking the `.app`: only the wrapper sets the PATH to the client and the firmware location.
+`XDG_STATE_HOME` and `XDG_DATA_HOME` count only when they are absolute paths; otherwise the defaults above apply, as the XDG Base Directory spec says.
+
+On macOS the `.app` works from Finder and Spotlight as well as through `phosphor`: the client is linked into its `Contents/MacOS`.
 
 ## Firmware
+
+`firmwareVariants` chooses which PM5 firmware the GUI offers to flash: `[ "standard" "bwm" ]` (default), one of them, or `[ ]` for none. `"bwm"` comes with `proxmark3-pm5` at no cost; `"standard"` is a second full proxmark3 build, once per proxmark3 or nixpkgs change. Without a variant the GUI reports the firmware as missing when you try to flash it.
+
+```nix
+phos5gui.override { firmwareVariants = [ "bwm" ]; }
+# or, with the module
+programs.phos5gui.firmwareVariants = [ "bwm" ];
+```
 
 The GUI expects a PM5 with `CAPABILITIES_VERSION` 13 (`hw version`). If the PM5 still runs firmware from another build, such as upstream's Windows release, flash the matching firmware first, from the GUI or with nix-proxmark5's `pm3-flash-bootrom` and `pm3-flash-fullimage`.
 
 ## Changes to upstream
 
-`pkgs/phos5gui-unix.patch`, needed because upstream only builds for Windows:
+`pkgs/phos5gui-unix.patch`, needed because upstream only builds and runs on Windows (to be offered upstream):
 
 - fixes a use-after-move in the non-Windows path that spawns `proxmark3` (upstream does not compile on Linux or macOS without it);
-- adds `PHOSPHOR_DUMPS_DIR`, since upstream writes dumps next to its executable, which is read-only in the Nix store.
+- accepts macOS's `/dev/cu.usbmodem*` ports: detection picks them, and every command was then refused as "Invalid port";
+- puts the executable's directory first on PATH, so a `.app` started from Finder finds the client next to it;
+- finds the firmware in a macOS `.app`'s `Contents/Resources`;
+- writes logs and dumps to `$XDG_STATE_HOME/phos5gui` when the directory next to the executable is read-only, adds `PHOSPHOR_DUMPS_DIR`, and creates the log directory;
+- names `proxmark3`, not `proxmark3.exe`, in the log header;
+- keeps the card history in `$XDG_DATA_HOME/phos5gui` and copies an existing one over;
+- ignores empty or relative `XDG_*` values.
 
-`tauri.conf.json` is changed at build time: no Windows sidecar and DLLs, only the firmware tree and the capabilities manifest as resources.
+`tauri.conf.json` is changed at build time: no Windows sidecar and DLLs, only the chosen firmware and the capabilities manifest as resources.
 
 ## Updating
 

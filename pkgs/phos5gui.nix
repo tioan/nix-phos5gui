@@ -5,19 +5,23 @@
 # DLLs and prebuilt firmware live in the repository. Here none of that is
 # used. The GUI drives `proxmark3` from proxmark3-pm5 (nix-proxmark5), and
 # the firmware it offers to flash is built from the same proxmark3 source,
-# once per PM5 variant (standard, BWM), so client and firmware always match.
+# once per PM5 variant chosen in `firmwareVariants` (default: standard and
+# BWM), so client and firmware always match.
 #
 # How the GUI finds things:
-#   - client: `proxmark3` next to its executable, else on PATH. The wrapper
-#     puts proxmark3-pm5 first on PATH.
+#   - client: `proxmark3` next to its executable, else on PATH. On macOS
+#     the client is linked into the .app's Contents/MacOS, so the .app also
+#     works from Finder or Spotlight; `phosphor` (the wrapper) puts
+#     proxmark3-pm5 first on PATH on both platforms.
 #   - firmware: $TAURI_RESOURCE_DIR/firmware/pm5/<variant>/, which the
-#     wrapper points at the bundled resources (lib/<productName> on Linux,
-#     the .app's Resources on macOS).
+#     wrapper points at the bundled resources (lib/<productName> on Linux),
+#     else the .app's Contents/Resources on macOS.
 #   - logs and dumps: upstream writes them next to the executable, which is
-#     read-only in the store. The wrapper sets PHOSPHOR_LOG_DIR and (with
-#     the patch below) PHOSPHOR_DUMPS_DIR to $XDG_STATE_HOME/phos5gui.
-#   - card history: SQLite in Tauri's app data dir (~/.local/share/
-#     com.phosphor.app, ~/Library/Application Support/com.phosphor.app).
+#     read-only in the store; with the patch below they go to
+#     $XDG_STATE_HOME/phos5gui (~/.local/state/phos5gui) instead.
+#   - card history: SQLite in $XDG_DATA_HOME/phos5gui (~/.local/share/
+#     phos5gui), on macOS too (patch); copied over once from Tauri's app
+#     data dir, where earlier versions kept it.
 #
 # UPDATING: set `version` and `rev` to the new upstream tag, src.hash,
 # npmDeps.hash and cargoHash to "", and build three times, pasting each
@@ -45,20 +49,42 @@
   systemdLibs,
   webkitgtk_4_1,
   proxmark3-pm5,
+  # Which PM5 firmware the GUI offers to flash: any of "standard" and
+  # "bwm", or [ ] for none (the GUI then reports the firmware as missing
+  # when asked to flash). "bwm" comes with proxmark3-pm5 for free;
+  # "standard" is a second full proxmark3 build.
+  firmwareVariants ? [
+    "standard"
+    "bwm"
+  ],
 }:
 
+assert lib.assertMsg (lib.all (
+  v:
+  lib.elem v [
+    "standard"
+    "bwm"
+  ]
+) firmwareVariants) "phos5gui: firmwareVariants may only contain \"standard\" and \"bwm\"";
+
 let
-  # The GUI flashes either variant; build the firmware for both from the
-  # client's own source.
-  pm3Bwm = proxmark3-pm5;
-  pm3Standard = proxmark3-pm5.overrideAttrs (old: {
-    pname = "${old.pname}-standard";
-    makeFlags = map (
-      f: if lib.hasPrefix "PLATFORM_EXTRAS=" f then "PLATFORM_EXTRAS=" else f
-    ) old.makeFlags;
-  });
+  # The firmware is built from the client's own source, so both match.
+  pm3For = {
+    bwm = proxmark3-pm5;
+    standard = proxmark3-pm5.overrideAttrs (old: {
+      pname = "${old.pname}-standard";
+      makeFlags = map (
+        f: if lib.hasPrefix "PLATFORM_EXTRAS=" f then "PLATFORM_EXTRAS=" else f
+      ) old.makeFlags;
+    });
+  };
+  withFirmware = firmwareVariants != [ ];
   # productName in tauri.conf.json: the name of the .app on macOS.
   appName = "Phosphor 2.2 GUI";
+  resources =
+    map (v: "firmware/pm5/${v}/*") firmwareVariants
+    ++ lib.optional withFirmware "firmware/pm5/fpga_bitstream.bin"
+    ++ [ "capabilities/pm5.json" ];
   # Where the Tauri bundle puts firmware/ and capabilities/.
   resourceDir =
     if stdenv.hostPlatform.isDarwin then
@@ -82,11 +108,16 @@ rustPlatform.buildRustPackage (finalAttrs: {
     hash = "sha256-gFwGVeVBRN8Y1QxCYNIFXDVnps03KpF5eZCWH7BzLHE=";
   };
 
-  # Upstream only builds for Windows. The patch fixes a use-after-move in
-  # the non-Windows spawn path, lets dumps go to $PHOSPHOR_DUMPS_DIR
-  # instead of next to the (read-only) executable, falls back to
-  # ~/.local/state/phos5gui for logs and dumps when that directory is not
-  # writable, and finds the firmware in a macOS .app's Resources.
+  # Upstream only builds and runs on Windows. The patch (to be offered
+  # upstream) fixes a use-after-move in the non-Windows spawn path, accepts
+  # macOS's /dev/cu.usbmodem* ports (detection picks them, and every
+  # command was then refused as "Invalid port"), puts the executable's
+  # directory first on PATH, finds the firmware in a macOS .app's
+  # Resources, writes logs and dumps to $XDG_STATE_HOME/phos5gui when the
+  # executable's directory is read-only ($PHOSPHOR_LOG_DIR and
+  # $PHOSPHOR_DUMPS_DIR still override), names `proxmark3`, not
+  # `proxmark3.exe`, in the log header, and keeps the card history in
+  # $XDG_DATA_HOME/phos5gui (empty or relative XDG_* values are ignored).
   patches = [ ./phos5gui-unix.patch ];
 
   cargoRoot = "src-tauri";
@@ -95,27 +126,27 @@ rustPlatform.buildRustPackage (finalAttrs: {
 
   postPatch = ''
     # Drop the Windows sidecar and its DLLs; Linux and macOS use the
-    # client from PATH. Bundle only the firmware tree and the manifest.
-    jq '
+    # client from PATH. Bundle only the chosen firmware and the manifest.
+    jq --argjson resources ${lib.escapeShellArg (builtins.toJSON resources)} '
       .bundle.externalBin = []
-      | .bundle.resources = [
-          "firmware/pm5/standard/*",
-          "firmware/pm5/bwm/*",
-          "firmware/pm5/fpga_bitstream.bin",
-          "capabilities/pm5.json"
-        ]
+      | .bundle.resources = $resources
       | .bundle.targets = "all"
     ' src-tauri/tauri.conf.json > tauri.conf.json.new
     mv tauri.conf.json.new src-tauri/tauri.conf.json
     rm -rf src-tauri/binaries
 
-    # Firmware that matches the client.
+    # Upstream's prebuilt firmware goes; the chosen variants, built from
+    # the client's source, come in.
     fw=src-tauri/firmware/pm5
-    install -m644 ${pm3Standard}/share/proxmark3/firmware/bootrom.elf $fw/standard/bootrom.elf
-    install -m644 ${pm3Standard}/share/proxmark3/firmware/fullimage.elf $fw/standard/fullimage.elf
-    install -m644 ${pm3Bwm}/share/proxmark3/firmware/bootrom.elf $fw/bwm/bootrom.elf
-    install -m644 ${pm3Bwm}/share/proxmark3/firmware/fullimage.elf $fw/bwm/fullimage.elf
-    install -m644 ${pm3Bwm}/share/proxmark3/resources/fpga_pm5.bin $fw/fpga_bitstream.bin
+    rm -rf $fw
+    mkdir -p $fw
+  ''
+  + lib.concatMapStrings (v: ''
+    install -Dm644 ${pm3For.${v}}/share/proxmark3/firmware/bootrom.elf $fw/${v}/bootrom.elf
+    install -Dm644 ${pm3For.${v}}/share/proxmark3/firmware/fullimage.elf $fw/${v}/fullimage.elf
+  '') firmwareVariants
+  + lib.optionalString withFirmware ''
+    install -m644 ${proxmark3-pm5}/share/proxmark3/resources/fpga_pm5.bin $fw/fpga_bitstream.bin
   '';
 
   nativeBuildInputs = [
@@ -160,23 +191,21 @@ rustPlatform.buildRustPackage (finalAttrs: {
     done
   '';
 
-  # One wrapper for both platforms: client on PATH, firmware location, and
-  # writable directories for logs and dumps. A shell wrapper, since the
-  # paths depend on $HOME.
+  # One wrapper for both platforms: client on PATH and the firmware
+  # location. Logs and dumps need nothing: the patch falls back to
+  # $XDG_STATE_HOME/phos5gui when the executable's directory is read-only.
   dontWrapGApps = true;
   postFixup = ''
     ${lib.optionalString stdenv.hostPlatform.isLinux ''makeWrapperArgs+=("''${gappsWrapperArgs[@]}")''}
     wrapProgramShell $out/bin/phosphor \
       "''${makeWrapperArgs[@]}" \
       --prefix PATH : ${lib.makeBinPath [ proxmark3-pm5 ]} \
-      --set-default TAURI_RESOURCE_DIR "$out/${resourceDir}" \
-      --run 'state="''${XDG_STATE_HOME:-$HOME/.local/state}/phos5gui"' \
-      --run 'export PHOSPHOR_LOG_DIR="''${PHOSPHOR_LOG_DIR:-$state/logs}"' \
-      --run 'export PHOSPHOR_DUMPS_DIR="''${PHOSPHOR_DUMPS_DIR:-$state/dumps}"'
+      --set-default TAURI_RESOURCE_DIR "$out/${resourceDir}"
   '';
 
   passthru = {
-    inherit pm3Standard pm3Bwm resourceDir;
+    inherit firmwareVariants resourceDir;
+    inherit proxmark3-pm5;
   };
 
   meta = {
