@@ -232,6 +232,39 @@ index 02e26f5..159c725 100644
 +    }
      std::fs::canonicalize(&dumps_dir).unwrap_or(dumps_dir)
  }
+diff --git a/src-tauri/src/pm3/version.rs b/src-tauri/src/pm3/version.rs
+index 30c3a15..4e5e0ce 100644
+--- a/src-tauri/src/pm3/version.rs
++++ b/src-tauri/src/pm3/version.rs
+@@ -98,6 +98,14 @@ pub fn compare_versions(client_ver: &str, os_ver: &str) -> bool {
+         return false;
+     }
+ 
++    // The same version string on both sides is the same build, even when it
++    // carries neither a commit hash nor a vX.Y version - e.g. a client and
++    // firmware built together from a source tarball, which report
++    // "Iceman/master/release (no_git)".
++    if client_ver.trim() == os_ver.trim() {
++        return true;
++    }
++
+     // Primary: compare commit hashes
+     let client_commit = extract_commit_hash(client_ver);
+     let os_commit = extract_commit_hash(os_ver);
+@@ -301,6 +309,13 @@ mod tests {
+         ));
+     }
+ 
++    #[test]
++    fn test_compare_identical_without_version() {
++        // Client and firmware built together from a source tarball.
++        let v = "Iceman/master/release (no_git)-suspect  no sha256";
++        assert!(compare_versions(v, v));
++    }
++
+     #[test]
+     fn test_compare_empty() {
+         assert!(!compare_versions("", ""));
 diff --git a/src-tauri/src/pm5/firmware.rs b/src-tauri/src/pm5/firmware.rs
 index eb75c04..f4438a7 100644
 --- a/src-tauri/src/pm5/firmware.rs
@@ -252,3 +285,47 @@ index eb75c04..f4438a7 100644
          }
      }
  
+diff --git a/src-tauri/src/probe/ng_protocol.rs b/src-tauri/src/probe/ng_protocol.rs
+index 2fac64d..881868d 100644
+--- a/src-tauri/src/probe/ng_protocol.rs
++++ b/src-tauri/src/probe/ng_protocol.rs
+@@ -156,18 +156,20 @@ pub struct NgResponse {
+ }
+ 
+ // ---------------------------------------------------------------------------
+-// CRC16 (CCITT-FALSE, poly 0x1021, init 0xFFFF)
++// CRC16 (CRC-14443-A: reflected poly 0x8408, init 0x6363), as used by the
++// Proxmark3 client and firmware for NG frames (common/crc16.c, CRC_14443_A).
++// Stored little-endian (low byte first) in the postamble.
+ // ---------------------------------------------------------------------------
+ 
+ fn crc16(data: &[u8]) -> u16 {
+-    let mut crc: u16 = 0xFFFF;
++    let mut crc: u16 = 0x6363;
+     for &byte in data {
+-        crc ^= (byte as u16) << 8;
++        crc ^= byte as u16;
+         for _ in 0..8 {
+-            if crc & 0x8000 != 0 {
+-                crc = (crc << 1) ^ 0x1021;
++            if crc & 0x0001 != 0 {
++                crc = (crc >> 1) ^ 0x8408;
+             } else {
+-                crc <<= 1;
++                crc >>= 1;
+             }
+         }
+     }
+@@ -778,6 +780,12 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn crc16_is_crc_14443_a() {
++        // Standard check value of CRC-16/ISO-IEC-14443-3-A.
++        assert_eq!(crc16(b"123456789"), 0xBF05);
++    }
++
+     #[test]
+     fn fpga_bitstream_frame_empty_payload() {
+         let frame = build_fpga_bitstream_frame(&[]);
