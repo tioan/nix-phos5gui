@@ -215,7 +215,7 @@ index b2ddeb6..d195985 100644
  
  /// Run the complete PM5 provisioning pipeline (bootloader -> MCU flash -> FPGA -> verify).
 diff --git a/src-tauri/src/flasher/pm5_provision.rs b/src-tauri/src/flasher/pm5_provision.rs
-index fc20dee..f791f6b 100644
+index fc20dee..3e8cfa2 100644
 --- a/src-tauri/src/flasher/pm5_provision.rs
 +++ b/src-tauri/src/flasher/pm5_provision.rs
 @@ -8,7 +8,6 @@ use tokio::time::sleep;
@@ -235,7 +235,7 @@ index fc20dee..f791f6b 100644
      emit(app, "verify", 100, verification.clone());
  
      Ok(verification)
-@@ -184,73 +183,26 @@ async fn flash_mcu(
+@@ -184,73 +183,42 @@ async fn flash_mcu(
      }
  }
  
@@ -261,11 +261,11 @@ index fc20dee..f791f6b 100644
 -
 -/// Load the FPGA bitstream via the concrete CMD_FPGA_BITSTREAM_LOAD NG frame
 -/// (Plan Section 8.1 / 12) instead of guessing client CLI strings.
-+/// Write the FPGA image to the PM5's FPGA flash through the client
-+/// (`hw fpga config`), which runs the firmware's
-+/// CMD_FPGA_BITSTREAM_CONFIG_START/WRITE/FINISH sequence in chunks and checks
-+/// the image's SHA-512. `fpga_pm5` is the image in the client's resources,
-+/// built from the same source as the firmware.
++/// Write the FPGA image to the PM5's FPGA flash through the client, which runs
++/// the firmware's CMD_FPGA_BITSTREAM_CONFIG_START/WRITE/FINISH sequence in
++/// chunks and checks the image's SHA-512. `fpga_pm5` is the image in the
++/// client's resources, built from the same source as the firmware.
++/// Current clients call this `pm5 fpga upgrade`; older ones `hw fpga config`.
  async fn load_fpga_bitstream(app: &AppHandle, port: &str) -> String {
 -    match find_fpga_bitstream(app) {
 -        Some(path) => {
@@ -276,7 +276,28 @@ index fc20dee..f791f6b 100644
 -                        "FPGA bitstream load skipped: failed to read {}: {e}",
 -                        path.display()
 -                    );
--                }
++    let attempts = [
++        ("pm5 fpga upgrade -f fpga_pm5", "FPGA firmware upgrade"),
++        ("hw fpga config -f fpga_pm5", "FPGA configuration"),
++    ];
++    let mut last = String::new();
++    for (cmd, marker) in attempts {
++        emit(app, "fpga", 70, format!("Writing FPGA image via `{cmd}`"));
++        match crate::pm3::connection::run_command(app, port, cmd).await {
++            Ok(out) => {
++                if out.lines().any(|l| l.contains(marker) && l.contains("successful")) {
++                    return "FPGA image written.".to_string();
++                }
++                last = out
++                    .lines()
++                    .rev()
++                    .find(|l| !l.trim().is_empty())
++                    .unwrap_or("")
++                    .to_string();
++                // The command exists but failed: don't retry with the old name.
++                if out.contains(marker) || out.contains("FPGA upgrade") {
++                    break;
+                 }
 -            };
 -            emit(
 -                app,
@@ -295,7 +316,7 @@ index fc20dee..f791f6b 100644
 -                Err(e) => format!(
 -                    "FPGA bitstream load failed: {e}. Verification will confirm FPGA state."
 -                ),
--            }
+             }
 -        }
 -        None => {
 -            emit(
@@ -306,17 +327,10 @@ index fc20dee..f791f6b 100644
 -            );
 -            "FPGA bitstream load skipped: no bitstream file found. Verification will confirm FPGA state."
 -                .to_string()
-+    emit(app, "fpga", 70, "Writing FPGA image via `hw fpga config -f fpga_pm5`");
-+    match crate::pm3::connection::run_command(app, port, "hw fpga config -f fpga_pm5").await {
-+        Ok(out) if out.contains("FPGA configuration successfully") => {
-+            "FPGA image written.".to_string()
++            Err(e) => last = e.to_string(),
          }
-+        Ok(out) => format!(
-+            "FPGA image write did not report success. Verification will confirm FPGA state. Output: {}",
-+            out.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("")
-+        ),
-+        Err(e) => format!("FPGA image write failed: {e}. Verification will confirm FPGA state."),
      }
++    format!("FPGA image write did not report success ({last}). Verification will confirm FPGA state.")
  }
  
 -async fn verify_pm5_state(port: &str) -> Result<String, AppError> {
@@ -324,7 +338,7 @@ index fc20dee..f791f6b 100644
      // Allow a longer settle time after flash/bitstream operations.
      // PM5 BWM needs time for battery management circuit to initialize.
      sleep(Duration::from_secs(6)).await;
-@@ -260,25 +212,22 @@ async fn verify_pm5_state(port: &str) -> Result<String, AppError> {
+@@ -260,25 +228,22 @@ async fn verify_pm5_state(port: &str) -> Result<String, AppError> {
      let mut bwm_ok = false;
      let mut bwm_detail = "unknown".to_string();
  
@@ -360,7 +374,7 @@ index fc20dee..f791f6b 100644
              }
          }
          if attempt < 3 {
-@@ -286,8 +235,17 @@ async fn verify_pm5_state(port: &str) -> Result<String, AppError> {
+@@ -286,8 +251,17 @@ async fn verify_pm5_state(port: &str) -> Result<String, AppError> {
          }
      }
  
