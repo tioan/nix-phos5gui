@@ -440,10 +440,10 @@ index 33fc1e0..b616879 100644
              app.manage(database);
              app.manage(Mutex::new(WizardMachine::new()));
 diff --git a/src-tauri/src/logging.rs b/src-tauri/src/logging.rs
-index e402c47..0a327d0 100644
+index e402c47..29a54d8 100644
 --- a/src-tauri/src/logging.rs
 +++ b/src-tauri/src/logging.rs
-@@ -66,7 +66,9 @@ static HANDLE: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
+@@ -66,7 +66,20 @@ static HANDLE: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
  fn resolve_log_dir() -> (PathBuf, &'static str) {
      if let Ok(dir) = std::env::var("PHOSPHOR_LOG_DIR") {
          if !dir.is_empty() {
@@ -451,10 +451,21 @@ index e402c47..0a327d0 100644
 +            let dir = PathBuf::from(dir);
 +            let _ = std::fs::create_dir_all(&dir);
 +            return (dir, "PHOSPHOR_LOG_DIR");
++        }
++    }
++
++    // On macOS and Linux logs are state: always $XDG_STATE_HOME/phos5gui/logs,
++    // even when the app bundle is writable (Home Manager copies .app bundles
++    // into ~/Applications, which made Contents/MacOS/logs win).
++    #[cfg(unix)]
++    if let Some(state) = state_dir() {
++        let candidate = state.join("phos5gui").join("logs");
++        if std::fs::create_dir_all(&candidate).is_ok() {
++            return (candidate, "XDG state directory");
          }
      }
  
-@@ -90,11 +92,44 @@ fn resolve_log_dir() -> (PathBuf, &'static str) {
+@@ -90,11 +103,44 @@ fn resolve_log_dir() -> (PathBuf, &'static str) {
          }
      }
  
@@ -499,7 +510,7 @@ index e402c47..0a327d0 100644
  /// Describe a file on disk well enough to identify which build it is.
  fn describe_file(path: &std::path::Path) -> String {
      match std::fs::metadata(path) {
-@@ -120,14 +155,22 @@ fn describe_file(path: &std::path::Path) -> String {
+@@ -120,14 +166,22 @@ fn describe_file(path: &std::path::Path) -> String {
  
  /// Locate the PM3 client the app would use, for the environment header.
  fn find_client_binary() -> Option<PathBuf> {
@@ -550,7 +561,7 @@ index 370bd81..e34d603 100644
      phosphor_lib::run()
  }
 diff --git a/src-tauri/src/pm3/connection.rs b/src-tauri/src/pm3/connection.rs
-index 02e26f5..159c725 100644
+index 02e26f5..8175994 100644
 --- a/src-tauri/src/pm3/connection.rs
 +++ b/src-tauri/src/pm3/connection.rs
 @@ -160,9 +160,10 @@ fn pm3_scope_names() -> Vec<&'static str> {
@@ -584,7 +595,7 @@ index 02e26f5..159c725 100644
          command.args(&["-p", port, "-f", "-c", cmd]);
          // See the Windows branch above: without this a timed-out PM3 child is
          // orphaned and keeps holding the serial port.
-@@ -2586,11 +2587,27 @@ dump             Dump MIFARE Classic tag to binary file\n";
+@@ -2586,11 +2587,36 @@ dump             Dump MIFARE Classic tag to binary file\n";
  }
  
  pub fn get_dumps_dir() -> std::path::PathBuf {
@@ -594,6 +605,15 @@ index 02e26f5..159c725 100644
 +        let dumps_dir = std::path::PathBuf::from(dir);
 +        let _ = std::fs::create_dir_all(&dumps_dir);
 +        return dumps_dir;
++    }
++    // On macOS and Linux never next to the executable, even if it is
++    // writable (Home Manager copies .app bundles into ~/Applications).
++    #[cfg(unix)]
++    if let Some(state) = crate::logging::state_dir() {
++        let dumps_dir = state.join("phos5gui").join("dumps");
++        if std::fs::create_dir_all(&dumps_dir).is_ok() {
++            return dumps_dir;
++        }
 +    }
      let base_dir = std::env::current_exe()
          .ok()

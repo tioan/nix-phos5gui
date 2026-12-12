@@ -75,7 +75,7 @@ The GUI expects a PM5 with `CAPABILITIES_VERSION` 13 (`hw version`). If the PM5 
 - accepts macOS's `/dev/cu.usbmodem*` ports: detection picks them, and every command was then refused as "Invalid port";
 - puts the executable's directory first on PATH, so a `.app` started from Finder finds the client next to it;
 - finds the firmware in a macOS `.app`'s `Contents/Resources`;
-- writes logs and dumps to `$XDG_STATE_HOME/phos5gui` when the directory next to the executable is read-only, adds `PHOSPHOR_DUMPS_DIR`, and creates the log directory;
+- always writes logs and dumps to `$XDG_STATE_HOME/phos5gui`, never next to the executable (Home Manager copies the `.app` writable into `~/Applications`), adds `PHOSPHOR_DUMPS_DIR`, and creates the log directory;
 - names `proxmark3`, not `proxmark3.exe`, in the log header;
 - keeps the card history in `$XDG_DATA_HOME/phos5gui` and moves an existing one over;
 - ignores empty or relative `XDG_*` values;
