@@ -1,5 +1,27 @@
+diff --git a/src-tauri/src/logging.rs b/src-tauri/src/logging.rs
+index e402c47..373ad90 100644
+--- a/src-tauri/src/logging.rs
++++ b/src-tauri/src/logging.rs
+@@ -90,6 +90,17 @@ fn resolve_log_dir() -> (PathBuf, &'static str) {
+         }
+     }
+ 
++    // Read-only install (Nix store) started without PHOSPHOR_LOG_DIR.
++    if let Some(state) = std::env::var_os("XDG_STATE_HOME")
++        .map(PathBuf::from)
++        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
++    {
++        let candidate = state.join("phos5gui").join("logs");
++        if std::fs::create_dir_all(&candidate).is_ok() {
++            return (candidate, "XDG state directory");
++        }
++    }
++
+     let candidate = std::env::temp_dir().join("phosphor-logs");
+     let _ = std::fs::create_dir_all(&candidate);
+     (candidate, "system temp (no writable location found)")
 diff --git a/src-tauri/src/pm3/connection.rs b/src-tauri/src/pm3/connection.rs
-index 02e26f5..b4f0221 100644
+index 02e26f5..65ca595 100644
 --- a/src-tauri/src/pm3/connection.rs
 +++ b/src-tauri/src/pm3/connection.rs
 @@ -338,7 +338,7 @@ async fn execute_pm3(
@@ -20,7 +42,7 @@ index 02e26f5..b4f0221 100644
          command.args(&["-p", port, "-f", "-c", cmd]);
          // See the Windows branch above: without this a timed-out PM3 child is
          // orphaned and keeps holding the serial port.
-@@ -2586,6 +2586,13 @@ dump             Dump MIFARE Classic tag to binary file\n";
+@@ -2586,11 +2586,28 @@ dump             Dump MIFARE Classic tag to binary file\n";
  }
  
  pub fn get_dumps_dir() -> std::path::PathBuf {
@@ -34,3 +56,39 @@ index 02e26f5..b4f0221 100644
      let base_dir = std::env::current_exe()
          .ok()
          .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")));
+     let dumps_dir = base_dir.join("dumps");
+-    let _ = std::fs::create_dir_all(&dumps_dir);
++    if std::fs::create_dir_all(&dumps_dir).is_err() {
++        // Read-only install started without PHOSPHOR_DUMPS_DIR (a macOS .app
++        // from Finder): the spawn's working directory must exist.
++        let state = std::env::var_os("XDG_STATE_HOME")
++            .map(std::path::PathBuf::from)
++            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state")))
++            .unwrap_or_else(std::env::temp_dir);
++        let fallback = state.join("phos5gui").join("dumps");
++        let _ = std::fs::create_dir_all(&fallback);
++        return fallback;
++    }
+     std::fs::canonicalize(&dumps_dir).unwrap_or(dumps_dir)
+ }
+diff --git a/src-tauri/src/pm5/firmware.rs b/src-tauri/src/pm5/firmware.rs
+index eb75c04..f4438a7 100644
+--- a/src-tauri/src/pm5/firmware.rs
++++ b/src-tauri/src/pm5/firmware.rs
+@@ -103,6 +103,15 @@ fn firmware_dirs(variant: Pm5Variant) -> Vec<PathBuf> {
+     if let Ok(exe) = std::env::current_exe() {
+         if let Some(dir) = exe.parent() {
+             dirs.push(dir.join("firmware").join("pm5").join(variant.as_str()));
++            // The bundle's resources without TAURI_RESOURCE_DIR: a macOS
++            // .app (Contents/MacOS -> Contents/Resources).
++            dirs.push(
++                dir.join("..")
++                    .join("Resources")
++                    .join("firmware")
++                    .join("pm5")
++                    .join(variant.as_str()),
++            );
+         }
+     }
+ 

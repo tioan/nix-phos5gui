@@ -83,8 +83,10 @@ rustPlatform.buildRustPackage (finalAttrs: {
   };
 
   # Upstream only builds for Windows. The patch fixes a use-after-move in
-  # the non-Windows spawn path and lets dumps go to $PHOSPHOR_DUMPS_DIR
-  # instead of next to the (read-only) executable.
+  # the non-Windows spawn path, lets dumps go to $PHOSPHOR_DUMPS_DIR
+  # instead of next to the (read-only) executable, falls back to
+  # ~/.local/state/phos5gui for logs and dumps when that directory is not
+  # writable, and finds the firmware in a macOS .app's Resources.
   patches = [ ./phos5gui-unix.patch ];
 
   cargoRoot = "src-tauri";
@@ -144,10 +146,18 @@ rustPlatform.buildRustPackage (finalAttrs: {
   # Tests expect the upstream Windows firmware and a device.
   doCheck = false;
 
-  # macOS: link the binary inside the .app into bin.
+  # macOS: link the binary inside the .app into bin, and the client next
+  # to the app's executable, where it looks first. Started from Finder or
+  # Spotlight the .app has no wrapper and no Nix PATH; the patch finds the
+  # firmware in Contents/Resources and writes logs and dumps to
+  # ~/.local/state/phos5gui then.
   postInstall = lib.optionalString stdenv.hostPlatform.isDarwin ''
     mkdir -p $out/bin
-    ln -s "$out/Applications/${appName}.app/Contents/MacOS/phosphor" $out/bin/phosphor
+    macos="$out/Applications/${appName}.app/Contents/MacOS"
+    ln -s "$macos/phosphor" $out/bin/phosphor
+    for f in ${proxmark3-pm5}/bin/*; do
+      ln -s "$f" "$macos/$(basename "$f")"
+    done
   '';
 
   # One wrapper for both platforms: client on PATH, firmware location, and
