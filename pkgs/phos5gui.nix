@@ -117,7 +117,14 @@ rustPlatform.buildRustPackage (finalAttrs: {
   # $PHOSPHOR_DUMPS_DIR still override), names `proxmark3`, not
   # `proxmark3.exe`, in the log header, and keeps the card history in
   # $XDG_DATA_HOME/phos5gui (empty or relative XDG_* values are ignored).
-  patches = [ ./phos5gui-unix.patch ];
+  #
+  # The tcp-transport patch lets the GUI reach a PM5 BWM over Wi-Fi
+  # (`tcp:<host>:<port>`, default port 18888), see README. It applies on top
+  # of the unix patch.
+  patches = [
+    ./phos5gui-unix.patch
+    ./phos5gui-tcp-transport.patch
+  ];
 
   cargoRoot = "src-tauri";
   buildAndTestSubdir = finalAttrs.cargoRoot;
