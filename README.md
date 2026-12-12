@@ -47,9 +47,11 @@ If you already use nix-proxmark5, let both share one client: `inputs.phos5gui.in
 
 - Logs: `$XDG_STATE_HOME/phos5gui/logs` (`~/.local/state/phos5gui/logs`), override with `PHOSPHOR_LOG_DIR`.
 - Dumps: `$XDG_STATE_HOME/phos5gui/dumps`, override with `PHOSPHOR_DUMPS_DIR`.
-- Card history (SQLite): `$XDG_DATA_HOME/phos5gui` (`~/.local/share/phos5gui`), on macOS too. A database from an earlier version in `~/Library/Application Support/com.phosphor.app` or `~/.local/share/com.phosphor.app` is copied over once.
+- Card history (SQLite): `$XDG_DATA_HOME/phos5gui` (`~/.local/share/phos5gui`), on macOS too. A database from an earlier version in `~/Library/Application Support/com.phosphor.app` or `~/.local/share/com.phosphor.app` is moved over once, and the old directory is removed if nothing else is left in it.
 
 `XDG_STATE_HOME` and `XDG_DATA_HOME` count only when they are absolute paths; otherwise the defaults above apply, as the XDG Base Directory spec says.
+
+One exception is forced by the OS: on macOS the system WebView (WKWebView) keeps its own data in `~/Library/WebKit/com.phosphor.app` and `~/Library/Caches/com.phosphor.app`. WebKit on macOS can't be pointed at another directory. On Linux WebKitGTK already uses `$XDG_DATA_HOME` and `$XDG_CACHE_HOME`.
 
 On macOS the `.app` works from Finder and Spotlight as well as through `phosphor`: the client is linked into its `Contents/MacOS`.
 
@@ -75,7 +77,7 @@ The GUI expects a PM5 with `CAPABILITIES_VERSION` 13 (`hw version`). If the PM5 
 - finds the firmware in a macOS `.app`'s `Contents/Resources`;
 - writes logs and dumps to `$XDG_STATE_HOME/phos5gui` when the directory next to the executable is read-only, adds `PHOSPHOR_DUMPS_DIR`, and creates the log directory;
 - names `proxmark3`, not `proxmark3.exe`, in the log header;
-- keeps the card history in `$XDG_DATA_HOME/phos5gui` and copies an existing one over;
+- keeps the card history in `$XDG_DATA_HOME/phos5gui` and moves an existing one over;
 - ignores empty or relative `XDG_*` values.
 
 `tauri.conf.json` is changed at build time: no Windows sidecar and DLLs, only the chosen firmware and the capabilities manifest as resources.

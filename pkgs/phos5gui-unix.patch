@@ -26,17 +26,24 @@ index 3386ae6..004da70 100644
  });
  
 diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
-index 33fc1e0..63f02ab 100644
+index 33fc1e0..b616879 100644
 --- a/src-tauri/src/lib.rs
 +++ b/src-tauri/src/lib.rs
-@@ -80,6 +80,28 @@ pub fn run() {
+@@ -80,6 +80,42 @@ pub fn run() {
                  .path()
                  .app_data_dir()
                  .expect("failed to resolve app data dir");
 +            // Outside Windows the card history follows the XDG Base Directory
 +            // spec on Linux and macOS alike: $XDG_DATA_HOME/phos5gui. A
 +            // database left in Tauri's app data dir by an earlier version is
-+            // copied over once.
++            // moved over once, and the old directory is removed if empty.
++            //
++            // Known exception (2026-12-12): on macOS the system WebView
++            // (WKWebView) keeps its own data in ~/Library/WebKit/<identifier>
++            // and ~/Library/Caches/<identifier>. WebKit on macOS cannot be
++            // pointed at another directory (Tauri's data_directory is not
++            // supported there), so this is forced by the OS. On Linux
++            // WebKitGTK already uses $XDG_DATA_HOME and $XDG_CACHE_HOME.
 +            #[cfg(not(target_os = "windows"))]
 +            let data_dir = match logging::data_dir() {
 +                Some(xdg) => {
@@ -45,11 +52,18 @@ index 33fc1e0..63f02ab 100644
 +                    let old_db = data_dir.join("phosphor.db");
 +                    if !new_db.exists() && old_db.is_file() && std::fs::create_dir_all(&xdg).is_ok() {
 +                        for suffix in ["", "-wal", "-shm"] {
-+                            let from = data_dir.join(format!("phosphor.db{suffix}"));
-+                            if from.is_file() {
-+                                let _ = std::fs::copy(&from, xdg.join(format!("phosphor.db{suffix}")));
++                            let name = format!("phosphor.db{suffix}");
++                            let from = data_dir.join(&name);
++                            let to = xdg.join(&name);
++                            if from.is_file() && std::fs::rename(&from, &to).is_err() {
++                                // Different filesystem: copy, then remove the original.
++                                if std::fs::copy(&from, &to).is_ok() {
++                                    let _ = std::fs::remove_file(&from);
++                                }
 +                            }
 +                        }
++                        // Only succeeds when nothing else is left in it.
++                        let _ = std::fs::remove_dir(&data_dir);
 +                    }
 +                    xdg
 +                }
