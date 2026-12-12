@@ -1,0 +1,48 @@
+{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1796098639,
+        "narHash": "sha256-1y2szwdr6vwZPJjJIPUh8pK+OFvCTaKpjpRpqIEb+dA=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "8c5f4a7eea85fbc561588082cbc4da65305f3cda",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-26.05",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "proxmark5": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796203266,
+        "narHash": "sha256-MiIBug6kjazRb2ykWSklNLsA23N/TeEOVofpwm6X8Fk=",
+        "owner": "tioan",
+        "repo": "nix-proxmark5",
+        "rev": "542f5ff2970154d418b6e875d02c5a1f5262fa49",
+        "type": "github"
+      },
+      "original": {
+        "owner": "tioan",
+        "repo": "nix-proxmark5",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "proxmark5": "proxmark5"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
