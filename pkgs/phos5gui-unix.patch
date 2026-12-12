@@ -215,7 +215,7 @@ index b2ddeb6..d195985 100644
  
  /// Run the complete PM5 provisioning pipeline (bootloader -> MCU flash -> FPGA -> verify).
 diff --git a/src-tauri/src/flasher/pm5_provision.rs b/src-tauri/src/flasher/pm5_provision.rs
-index fc20dee..3e8cfa2 100644
+index fc20dee..14471a0 100644
 --- a/src-tauri/src/flasher/pm5_provision.rs
 +++ b/src-tauri/src/flasher/pm5_provision.rs
 @@ -8,7 +8,6 @@ use tokio::time::sleep;
@@ -235,7 +235,7 @@ index fc20dee..3e8cfa2 100644
      emit(app, "verify", 100, verification.clone());
  
      Ok(verification)
-@@ -184,73 +183,42 @@ async fn flash_mcu(
+@@ -184,73 +183,56 @@ async fn flash_mcu(
      }
  }
  
@@ -287,16 +287,6 @@ index fc20dee..3e8cfa2 100644
 +            Ok(out) => {
 +                if out.lines().any(|l| l.contains(marker) && l.contains("successful")) {
 +                    return "FPGA image written.".to_string();
-+                }
-+                last = out
-+                    .lines()
-+                    .rev()
-+                    .find(|l| !l.trim().is_empty())
-+                    .unwrap_or("")
-+                    .to_string();
-+                // The command exists but failed: don't retry with the old name.
-+                if out.contains(marker) || out.contains("FPGA upgrade") {
-+                    break;
                  }
 -            };
 -            emit(
@@ -316,6 +306,25 @@ index fc20dee..3e8cfa2 100644
 -                Err(e) => format!(
 -                    "FPGA bitstream load failed: {e}. Verification will confirm FPGA state."
 -                ),
++                last = out
++                    .lines()
++                    .rev()
++                    .find(|l| !l.trim().is_empty())
++                    .unwrap_or("")
++                    .to_string();
++                // Only a client that does not know the command at all may be
++                // retried with the old name. Any output that mentions the FPGA
++                // means the command ran, so a write may have started: never
++                // start a second write.
++                if !may_have_written_fpga(&out) {
++                    continue;
++                }
++                break;
++            }
++            // Timed out or killed: the write may have started. Don't retry.
++            Err(e) => {
++                last = e.to_string();
++                break;
              }
 -        }
 -        None => {
@@ -327,18 +336,23 @@ index fc20dee..3e8cfa2 100644
 -            );
 -            "FPGA bitstream load skipped: no bitstream file found. Verification will confirm FPGA state."
 -                .to_string()
-+            Err(e) => last = e.to_string(),
          }
      }
 +    format!("FPGA image write did not report success ({last}). Verification will confirm FPGA state.")
  }
  
 -async fn verify_pm5_state(port: &str) -> Result<String, AppError> {
++/// True unless the client's output shows it did not know the FPGA command at
++/// all (an unknown command only prints the command table, which names no FPGA).
++fn may_have_written_fpga(out: &str) -> bool {
++    out.to_ascii_lowercase().contains("fpga")
++}
++
 +async fn verify_pm5_state(app: &AppHandle, port: &str, variant: &str) -> Result<String, AppError> {
      // Allow a longer settle time after flash/bitstream operations.
      // PM5 BWM needs time for battery management circuit to initialize.
      sleep(Duration::from_secs(6)).await;
-@@ -260,25 +228,22 @@ async fn verify_pm5_state(port: &str) -> Result<String, AppError> {
+@@ -260,25 +242,22 @@ async fn verify_pm5_state(port: &str) -> Result<String, AppError> {
      let mut bwm_ok = false;
      let mut bwm_detail = "unknown".to_string();
  
@@ -374,7 +388,7 @@ index fc20dee..3e8cfa2 100644
              }
          }
          if attempt < 3 {
-@@ -286,8 +251,17 @@ async fn verify_pm5_state(port: &str) -> Result<String, AppError> {
+@@ -286,8 +265,17 @@ async fn verify_pm5_state(port: &str) -> Result<String, AppError> {
          }
      }
  
@@ -392,6 +406,24 @@ index fc20dee..3e8cfa2 100644
          match ng_protocol::query_bwm_battery_raw(port, 115200).await {
              Ok(raw) => {
                  if let Some(status) = parse_battery_status(&raw) {
+@@ -330,3 +318,17 @@ async fn verify_pm5_state(port: &str) -> Result<String, AppError> {
+         )))
+     }
+ }
++
++#[cfg(test)]
++mod fpga_fallback_tests {
++    use super::may_have_written_fpga;
++
++    #[test]
++    fn fallback_only_for_unknown_command() {
++        // Old client, `pm5` unknown: only the top-level command table.
++        assert!(!may_have_written_fpga("[=] help             This help\n[=] hw               { Hardware commands... }\n"));
++        // New client that ran and failed: no second write.
++        assert!(may_have_written_fpga("[=] FPGA upgrade: sending 4096 bytes\n[!!] Error\n"));
++        assert!(may_have_written_fpga("[!] fpga image hash mismatch\n"));
++    }
++}
 diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
 index 33fc1e0..b616879 100644
 --- a/src-tauri/src/lib.rs
@@ -561,7 +593,7 @@ index 370bd81..e34d603 100644
      phosphor_lib::run()
  }
 diff --git a/src-tauri/src/pm3/connection.rs b/src-tauri/src/pm3/connection.rs
-index 02e26f5..8175994 100644
+index 02e26f5..ff00640 100644
 --- a/src-tauri/src/pm3/connection.rs
 +++ b/src-tauri/src/pm3/connection.rs
 @@ -160,9 +160,10 @@ fn pm3_scope_names() -> Vec<&'static str> {
@@ -586,7 +618,18 @@ index 02e26f5..8175994 100644
              .output();
  
          // Note: When the timeout fires and the future is dropped, Tauri's shell plugin
-@@ -1932,7 +1933,7 @@ async fn run_binary_direct(
+@@ -723,6 +724,10 @@ fn is_long_running(cmd: &str) -> bool {
+         "hf mfdes bruteaid",
+         "hf mfdes bruteisofid",
+         "hf mfdes brutedamslot",
++        // Writing the PM5 FPGA flash takes longer than the 30s default; a
++        // timeout mid-write must not happen.
++        "pm5 fpga upgrade",
++        "hw fpga config",
+     ];
+     LONG.iter().any(|l| {
+         // Require the match to end at a boundary so "lf t55xx chk" does not
+@@ -1932,7 +1937,7 @@ async fn run_binary_direct(
  
      #[cfg(not(target_os = "windows"))]
      {
@@ -595,7 +638,16 @@ index 02e26f5..8175994 100644
          command.args(&["-p", port, "-f", "-c", cmd]);
          // See the Windows branch above: without this a timed-out PM3 child is
          // orphaned and keeps holding the serial port.
-@@ -2586,11 +2587,36 @@ dump             Dump MIFARE Classic tag to binary file\n";
+@@ -2563,6 +2568,8 @@ dump             Dump MIFARE Classic tag to binary file\n";
+             // same command with a 3600s budget.
+             "hf mf autopwn",
+             "hf mf autopwn -f default",
++            "pm5 fpga upgrade -f fpga_pm5",
++            "hw fpga config -f fpga_pm5",
+         ] {
+             assert!(is_long_running(cmd), "{} should use the long timeout", cmd);
+         }
+@@ -2586,11 +2593,36 @@ dump             Dump MIFARE Classic tag to binary file\n";
  }
  
  pub fn get_dumps_dir() -> std::path::PathBuf {
