@@ -94,7 +94,6 @@
               test -f "$res/firmware/pm5/$v/bootrom.elf"
               test -f "$res/firmware/pm5/$v/fullimage.elf"
             done
-            test -f "$res/firmware/pm5/fpga_bitstream.bin"
             # Standard and BWM images differ: two builds, not one copied twice.
             ! cmp -s "$res/firmware/pm5/standard/fullimage.elf" "$res/firmware/pm5/bwm/fullimage.elf"
             touch $out
@@ -110,8 +109,7 @@
               res="${bwmOnly}/${bwmOnly.resourceDir}"
               test -f "$res/firmware/pm5/bwm/fullimage.elf"
               test ! -e "$res/firmware/pm5/standard"
-              test -f "$res/firmware/pm5/fpga_bitstream.bin"
-              res="${none}/${none.resourceDir}"
+                res="${none}/${none.resourceDir}"
               test ! -e "$res/firmware"
               test -f "$res/capabilities/pm5.json"
               touch $out

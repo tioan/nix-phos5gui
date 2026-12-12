@@ -78,9 +78,14 @@ The GUI expects a PM5 with `CAPABILITIES_VERSION` 13 (`hw version`). If the PM5 
 - writes logs and dumps to `$XDG_STATE_HOME/phos5gui` when the directory next to the executable is read-only, adds `PHOSPHOR_DUMPS_DIR`, and creates the log directory;
 - names `proxmark3`, not `proxmark3.exe`, in the log header;
 - keeps the card history in `$XDG_DATA_HOME/phos5gui` and moves an existing one over;
-- ignores empty or relative `XDG_*` values.
+- ignores empty or relative `XDG_*` values;
+- sends the direct serial NG frames with the CRC the firmware expects (CRC-14443-A, high byte first), so the capabilities probe works and the yellow "Could not verify device capabilities version" banner goes away;
+- reads the version status in the shape the backend sends it and treats identical version strings as a match (no false flash prompt);
+- shows the PM5 tabs for a device the client reports as "Proxmark5";
+- PM5 panels use the firmware's real commands and structs: BWM battery (`bwm_battery_info_t`), CEP (`cep_status_t`), factory info (`CMD_EEPROM_FACTORY_INFO_READ`), RGB colour (`CMD_PM5_RGB_SET`). FPGA status, RGB read-back, power rails and antenna telemetry have no firmware command; their panels say so and send nothing. Upstream used opcodes there that belong to other firmware commands (for example `CMD_FPGA_BITSTREAM_CONFIG_START`, `CMD_PM5_POWERSAVE`, `CMD_ANT_CONTROL_WRITE`);
+- the PM5 provisioning flow writes the FPGA image with `hw fpga config -f fpga_pm5` and checks it with `hw version`, instead of sending the whole image in one frame.
 
-`tauri.conf.json` is changed at build time: no Windows sidecar and DLLs, only the chosen firmware and the capabilities manifest as resources.
+`tauri.conf.json` is changed at build time: no Windows sidecar and DLLs, only the chosen firmware and the capabilities manifest as resources. The FPGA image comes from the client's own resources.
 
 ## Updating
 

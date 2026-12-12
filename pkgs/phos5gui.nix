@@ -83,7 +83,6 @@ let
   appName = "Phosphor 2.2 GUI";
   resources =
     map (v: "firmware/pm5/${v}/*") firmwareVariants
-    ++ lib.optional withFirmware "firmware/pm5/fpga_bitstream.bin"
     ++ [ "capabilities/pm5.json" ];
   # Where the Tauri bundle puts firmware/ and capabilities/.
   resourceDir =
@@ -144,10 +143,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
   + lib.concatMapStrings (v: ''
     install -Dm644 ${pm3For.${v}}/share/proxmark3/firmware/bootrom.elf $fw/${v}/bootrom.elf
     install -Dm644 ${pm3For.${v}}/share/proxmark3/firmware/fullimage.elf $fw/${v}/fullimage.elf
-  '') firmwareVariants
-  + lib.optionalString withFirmware ''
-    install -m644 ${proxmark3-pm5}/share/proxmark3/resources/fpga_pm5.bin $fw/fpga_bitstream.bin
-  '';
+  '') firmwareVariants;
 
   nativeBuildInputs = [
     cargo-tauri.hook
