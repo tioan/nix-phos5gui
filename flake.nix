@@ -87,24 +87,39 @@
           smoke = pkgs.runCommand "nix-phos5gui-smoke" { } ''
             bin=${lib.getExe own.phos5gui}
             test -x "$bin"
-            grep -q '${own.phos5gui.passthru.pm3Bwm}/bin' "$bin"
+            grep -q '${own.phos5gui.proxmark3-pm5}/bin' "$bin"
             res="${own.phos5gui}/${own.phos5gui.resourceDir}"
             grep -q TAURI_RESOURCE_DIR "$bin"
             for v in standard bwm; do
               test -f "$res/firmware/pm5/$v/bootrom.elf"
               test -f "$res/firmware/pm5/$v/fullimage.elf"
             done
-            test -f "$res/firmware/pm5/fpga_bitstream.bin"
             # Standard and BWM images differ: two builds, not one copied twice.
             ! cmp -s "$res/firmware/pm5/standard/fullimage.elf" "$res/firmware/pm5/bwm/fullimage.elf"
             touch $out
           '';
+          # firmwareVariants: only what was asked for ends up in the bundle,
+          # and the app still builds with none.
+          firmware-variants =
+            let
+              bwmOnly = own.phos5gui.override { firmwareVariants = [ "bwm" ]; };
+              none = own.phos5gui.override { firmwareVariants = [ ]; };
+            in
+            pkgs.runCommand "nix-phos5gui-firmware-variants" { } ''
+              res="${bwmOnly}/${bwmOnly.resourceDir}"
+              test -f "$res/firmware/pm5/bwm/fullimage.elf"
+              test ! -e "$res/firmware/pm5/standard"
+                res="${none}/${none.resourceDir}"
+              test ! -e "$res/firmware"
+              test -f "$res/capabilities/pm5.json"
+              touch $out
+            '';
         }
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           # Package, udev rules and dialout group end up in the system.
           nixos-module =
             assert builtins.elem own.phos5gui nixosConfig.environment.systemPackages;
-            assert builtins.elem own.phos5gui.pm3Bwm nixosConfig.services.udev.packages;
+            assert builtins.elem own.phos5gui.proxmark3-pm5 nixosConfig.services.udev.packages;
             assert builtins.elem "dialout" nixosConfig.users.users.alice.extraGroups;
             pkgs.runCommand "nix-phos5gui-nixos-module" { } "touch $out";
         }
