@@ -1,8 +1,12 @@
 diff --git a/src-tauri/src/commands/scan.rs b/src-tauri/src/commands/scan.rs
-index 050319c..b3aef3b 100644
+index 050319c..7a4aa5f 100644
 --- a/src-tauri/src/commands/scan.rs
 +++ b/src-tauri/src/commands/scan.rs
-@@ -28,12 +28,12 @@ pub async fn scan_card(
+@@ -25,15 +25,16 @@ pub async fn scan_card(
+     app: AppHandle,
+     machine: State<'_, Mutex<WizardMachine>>,
+     hf_state: State<'_, HfOperationState>,
++    session: State<'_, crate::pm3::connection::ManagedPm5Session>,
      quick_scan: Option<bool>,
  ) -> Result<WizardState, AppError> {
      // Get the port from current state, then transition to ScanningCard
@@ -18,7 +22,7 @@ index 050319c..b3aef3b 100644
              _ => {
                  return Err(AppError::InvalidTransition(
                      "Must be in DeviceConnected to scan".to_string(),
-@@ -41,7 +41,7 @@ pub async fn scan_card(
+@@ -41,7 +42,7 @@ pub async fn scan_card(
              }
          };
          m.transition(WizardAction::StartScan)?;
@@ -27,22 +31,101 @@ index 050319c..b3aef3b 100644
      };
  
      // Bootstrap dumps directory
-@@ -340,6 +340,9 @@ pub async fn scan_card(
+@@ -340,6 +341,10 @@ pub async fn scan_card(
                      Some("Blank EM4305 chip — no credential payload to emulate or read.".to_string())
                  };
              }
-+            // The scan is over and no client runs on the port: blink the PM5
-+            // LED. Fire and forget, it cannot change the result.
-+            crate::probe::card_blink::on_card_found(&model, &port);
++            // The scan is over: blink the PM5 LED unless an interactive
++            // session's client still has the port open. Fire and forget, it
++            // cannot change the result.
++            crate::probe::card_blink::on_card_found(&model, &port, session.is_active_on(&port));
              finish_scan(&machine, card_type, card_data)
          }
          None => {
+diff --git a/src-tauri/src/pm3/connection.rs b/src-tauri/src/pm3/connection.rs
+index 3b63d0b..a342800 100644
+--- a/src-tauri/src/pm3/connection.rs
++++ b/src-tauri/src/pm3/connection.rs
+@@ -1150,15 +1150,32 @@ pub async fn send_interactive_command(
+ /// `send` serialises commands through the inner async mutex.
+ pub struct ManagedPm5Session {
+     session: tokio::sync::Mutex<Option<Pm5Session>>,
++    /// `transport::lock_key` of the port the session's client has open. The
++    /// port lock is only held while spawning, so while a session runs the lock
++    /// is free although the client owns the link; direct NG writers (the card
++    /// blink) check this instead.
++    active_port: Mutex<Option<String>>,
+ }
+ 
+ impl ManagedPm5Session {
+     pub fn new() -> Self {
+         Self {
+             session: tokio::sync::Mutex::new(None),
++            active_port: Mutex::new(None),
+         }
+     }
+ 
++    /// Whether a session's client has `port` open.
++    pub fn is_active_on(&self, port: &str) -> bool {
++        let active = self.active_port.lock().unwrap_or_else(|e| e.into_inner());
++        active.as_deref() == Some(transport::lock_key(port).as_str())
++    }
++
++    fn set_active_port(&self, port: Option<&str>) {
++        *self.active_port.lock().unwrap_or_else(|e| e.into_inner()) =
++            port.map(transport::lock_key);
++    }
++
+     /// Start (or replace) the interactive session for `port`.
+     pub async fn start(&self, port: &str) -> Result<(), AppError> {
+         let _port_guard = acquire_port_lock(port, PM3_COMMAND_TIMEOUT).await?;
+@@ -1168,6 +1185,7 @@ impl ManagedPm5Session {
+             old.stop().await;
+         }
+         *guard = Some(session);
++        self.set_active_port(Some(port));
+         Ok(())
+     }
+ 
+@@ -1185,6 +1203,7 @@ impl ManagedPm5Session {
+         if let Some(session) = self.session.lock().await.take() {
+             session.stop().await;
+         }
++        self.set_active_port(None);
+     }
+ }
+ 
+@@ -2175,9 +2194,23 @@ mod tests {
+     use super::{
+         friendly_exit_code, interpret_pm3_result, is_banner_only, is_card_dependent,
+         is_safe_pm3_command_chain, is_t55xx_memory_cmd, pm3_error_line, rejected_command,
+-        validate_interactive_command,
++        validate_interactive_command, ManagedPm5Session,
+     };
+ 
++    #[test]
++    fn session_reports_the_port_its_client_has_open() {
++        let session = ManagedPm5Session::new();
++        assert!(!session.is_active_on("/dev/ttyACM0"));
++        session.set_active_port(Some("/dev/ttyACM0"));
++        assert!(session.is_active_on("/dev/ttyACM0"));
++        assert!(!session.is_active_on("/dev/ttyACM1"));
++        session.set_active_port(Some("tcp:PM5.local:18888"));
++        assert!(session.is_active_on("tcp:pm5.LOCAL:18888"));
++        assert!(!session.is_active_on("/dev/ttyACM0"));
++        session.set_active_port(None);
++        assert!(!session.is_active_on("tcp:pm5.local:18888"));
++    }
++
+     #[test]
+     fn interactive_command_rejects_embedded_newlines() {
+         assert!(validate_interactive_command("hw version").is_ok());
 diff --git a/src-tauri/src/probe/card_blink.rs b/src-tauri/src/probe/card_blink.rs
 new file mode 100644
-index 0000000..4b8ec7b
+index 0000000..5da8beb
 --- /dev/null
 +++ b/src-tauri/src/probe/card_blink.rs
-@@ -0,0 +1,253 @@
+@@ -0,0 +1,327 @@
 +//! Short LED blink on the PM5 when a scan has found a card.
 +//!
 +//! The GUI sets the antenna RGB LED with CMD_PM5_RGB_SET (0x0178, payload
@@ -52,8 +135,14 @@ index 0000000..4b8ec7b
 +//! The blink is a courtesy and never part of the scan: it runs in its own
 +//! task after the result is decided, skips silently when the port is busy
 +//! (a running `proxmark3` owns the link; NG has no multiplexing), and every
-+//! failure is only logged. It is limited to USB serial ports: the release
-+//! frame is not verified over `tcp:` yet.
++//! failure is only logged. It works on USB serial ports and on `tcp:` ports
++//! (the BWM answers the same NG frames over Wi-Fi, with a CRC where USB sends
++//! the postamble magic; `read_ng_response` takes both).
++//!
++//! "Busy" means two things: the per-port lock is taken (a one-shot or
++//! streaming client is running), or the interactive session's client has the
++//! port open (`ManagedPm5Session::is_active_on`; that session holds the lock
++//! only while it spawns).
 +//!
 +//! Setting: `$XDG_CONFIG_HOME/phos5gui/card-blink` (`~/.config/phos5gui/
 +//! card-blink`, on macOS too). The blink is on by default; a file whose first
@@ -124,9 +213,15 @@ index 0000000..4b8ec7b
 +    upper.contains("PM5") || upper.contains("PROXMARK5")
 +}
 +
-+/// Whether a blink applies to this device and link.
++/// Whether a blink applies to this device and link: a PM5 on a USB serial
++/// or `tcp:` port.
 +pub fn applies_to(model: &str, port: &str) -> bool {
-+    is_pm5_model(model) && matches!(transport::classify_port(port), Some(transport::PortKind::Serial))
++    is_pm5_model(model) && transport::is_valid_port(port)
++}
++
++/// All conditions known before the port is tried.
++pub fn should_blink(model: &str, port: &str, session_active: bool, enabled: bool) -> bool {
++    enabled && !session_active && applies_to(model, port)
 +}
 +
 +/// Send green, wait, send the release frame, each with its response.
@@ -171,8 +266,8 @@ index 0000000..4b8ec7b
 +
 +/// Called when a scan found a card. Returns at once; the blink runs on its
 +/// own task and cannot change the scan result.
-+pub fn on_card_found(model: &str, port: &str) {
-+    if !applies_to(model, port) || !enabled_in_config() {
++pub fn on_card_found(model: &str, port: &str, session_active: bool) {
++    if !should_blink(model, port, session_active, enabled_in_config()) {
 +        return;
 +    }
 +    let port = port.to_string();
@@ -230,12 +325,74 @@ index 0000000..4b8ec7b
 +    }
 +
 +    #[test]
-+    fn applies_to_pm5_on_usb_only() {
++    fn applies_to_pm5_on_usb_and_tcp() {
 +        assert!(applies_to("Proxmark5", "/dev/ttyACM0"));
 +        assert!(applies_to("PM5 RDV", "COM3"));
++        assert!(applies_to("Proxmark5", "tcp:192.168.4.1:18888"));
 +        assert!(!applies_to("Proxmark3 RDV4", "/dev/ttyACM0"));
-+        assert!(!applies_to("Proxmark5", "tcp:192.168.4.1:18888"));
++        assert!(!applies_to("Proxmark3 RDV4", "tcp:192.168.4.1:18888"));
 +        assert!(!applies_to("Proxmark5", "not a port"));
++    }
++
++    #[test]
++    fn no_blink_while_a_session_client_has_the_port_open() {
++        assert!(should_blink("Proxmark5", "/dev/ttyACM0", false, true));
++        assert!(!should_blink("Proxmark5", "/dev/ttyACM0", true, true));
++        assert!(!should_blink("Proxmark5", "/dev/ttyACM0", false, false));
++        assert!(!should_blink("Proxmark3 RDV4", "/dev/ttyACM0", false, true));
++    }
++
++    /// Response to CMD_PM5_RGB_SET over `tcp:`: a real CRC (high byte first)
++    /// where USB sends the postamble magic.
++    const OK_RESPONSE_WITH_CRC: [u8; 12] = [
++        0x50, 0x4d, 0x33, 0x62, 0x00, 0x80, 0x00, 0x00, 0x78, 0x01, 0x77, 0xdc,
++    ];
++
++    #[test]
++    fn crc_response_is_accepted_like_the_usb_one() {
++        let resp = read_ng_response(&mut Cursor::new(OK_RESPONSE_WITH_CRC)).expect("crc frame");
++        assert_eq!((resp.status, resp.cmd), (0, CMD_PM5_RGB_SET));
++        let resp = read_ng_response(&mut Cursor::new(ok_response())).expect("usb frame");
++        assert_eq!((resp.status, resp.cmd), (0, CMD_PM5_RGB_SET));
++    }
++
++    /// A BWM stand-in on loopback: answers two RGB requests with the
++    /// CRC-style response and returns the bytes it received.
++    fn fake_bwm() -> (String, std::thread::JoinHandle<Vec<u8>>) {
++        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
++        let port = format!("tcp:127.0.0.1:{}", listener.local_addr().expect("addr").port());
++        let handle = std::thread::spawn(move || {
++            let (mut conn, _) = listener.accept().expect("accept");
++            let mut seen = Vec::new();
++            for _ in 0..2 {
++                let mut request = [0u8; 13];
++                conn.read_exact(&mut request).expect("read request");
++                seen.extend_from_slice(&request);
++                conn.write_all(&OK_RESPONSE_WITH_CRC).expect("write reply");
++            }
++            seen
++        });
++        (port, handle)
++    }
++
++    #[tokio::test]
++    async fn blink_over_tcp_sends_green_then_release() {
++        let (port, device) = fake_bwm();
++        blink(&port).await.expect("blink over tcp");
++        assert_eq!(
++            device.join().expect("device thread"),
++            [rgb_frame([0, 255, 0]), rgb_frame([0, 0, 0])].concat()
++        );
++    }
++
++    #[tokio::test]
++    async fn blink_leaves_a_busy_port_alone() {
++        // Nothing listens here: a connect attempt would fail with another
++        // error, so the message proves the lock was checked first.
++        let port = "tcp:127.0.0.1:9";
++        let _held = port_serial_lock(port).lock_owned().await;
++        let err = blink(port).await.expect_err("busy").to_string();
++        assert!(err.contains("busy"), "{err}");
 +    }
 +
 +    /// Reader and writer in one, like a link to a device.

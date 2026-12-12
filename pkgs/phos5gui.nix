@@ -123,7 +123,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
   # of the unix patch.
   #
   # The card-blink patch makes the PM5's LED blink green for 150 ms when a
-  # scan finds a card (USB only, off with $XDG_CONFIG_HOME/phos5gui/
+  # scan finds a card (USB and tcp:, off with $XDG_CONFIG_HOME/phos5gui/
   # card-blink), see README. It applies on top of the tcp-transport patch.
   patches = [
     ./phos5gui-unix.patch

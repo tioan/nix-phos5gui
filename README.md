@@ -104,7 +104,8 @@ Port 18888 is the default of `hw bwm wifi --port`: the client sends it to the BW
 `pkgs/phos5gui-card-blink.patch`, a short LED blink when a scan finds a card (on top of the tcp-transport patch):
 
 - when a scan finds a card, the PM5's RGB LED shows green for about 150 ms (`CMD_PM5_RGB_SET`, `[0, 255, 0]`), then `[0, 0, 0]`, which hands the LED back to the firmware;
-- on by default, because the point is feedback without looking at the screen, and it only ever touches a PM5 on a free USB port. It sends nothing to other devices, nothing over `tcp:` (the release is not verified there) and nothing while a `proxmark3` client uses the port; a failed blink is only logged and never changes the scan result;
+- only the scan wizard blinks (the place where the GUI decides "card found"); reads from the other tabs do not;
+- on by default, because the point is feedback without looking at the screen, and it only ever touches a PM5, over USB or `tcp:` (the BWM answers the same frames over Wi-Fi). It sends nothing to other devices and nothing while a `proxmark3` client uses the port: neither while the port lock is taken nor while the interactive session's client has the port open. A failed blink is only logged and never changes the scan result;
 - off with a file `$XDG_CONFIG_HOME/phos5gui/card-blink` (else `~/.config/phos5gui/card-blink`, on macOS too) whose first word is `off` (`0`, `false`, `no` and `disabled` work too; `#` starts a comment):
 
   ```sh
