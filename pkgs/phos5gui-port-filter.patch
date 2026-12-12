@@ -1,27 +1,39 @@
 diff --git a/src-tauri/src/pm3/connection.rs b/src-tauri/src/pm3/connection.rs
-index 3a8822b..9b03d7d 100644
+index 3a8822b..2292faa 100644
 --- a/src-tauri/src/pm3/connection.rs
 +++ b/src-tauri/src/pm3/connection.rs
-@@ -1860,9 +1860,14 @@ fn build_port_candidates() -> Vec<String> {
+@@ -1860,10 +1860,10 @@ fn build_port_candidates() -> Vec<String> {
          }
      }
  
+-    // If serialport couldn't list ports (or returned none), fall back to static list
+-    if scored.is_empty() {
+-        scored = build_fallback_candidates();
+-    }
 +    // serialport lists every tty on the machine (on macOS e.g.
 +    // /dev/cu.Bluetooth-Incoming-Port, whose open blocks for seconds). Only
 +    // ports the rest of the app accepts can be a PM3, so probe only those.
-+    scored = only_probeable_ports(scored);
-+
-     // If serialport couldn't list ports (or returned none), fall back to static list
-     if scored.is_empty() {
--        scored = build_fallback_candidates();
-+        scored = only_probeable_ports(build_fallback_candidates());
-     }
++    scored = enumerated_or_fallback(scored);
  
      // Network and BLE devices cannot be enumerated. Ports named in
-@@ -1880,6 +1885,16 @@ fn build_port_candidates() -> Vec<String> {
+     // PHOSPHOR_TCP_PORTS are tried, `tcp:` ones first (the user asked for them
+@@ -1880,6 +1880,29 @@ fn build_port_candidates() -> Vec<String> {
      scored.into_iter().map(|(_, port)| port).collect()
  }
  
++/// Candidates from the enumeration, or the static fallback list when
++/// `serialport` listed nothing at all (or failed). A listing that held only
++/// ports that cannot be a PM3 stays empty: a Mac without a PM5 on USB always
++/// lists the Bluetooth port, and probing guessed names there costs time for
++/// nothing.
++fn enumerated_or_fallback(listed: Vec<(u32, String)>) -> Vec<(u32, String)> {
++    if listed.is_empty() {
++        build_fallback_candidates()
++    } else {
++        only_probeable_ports(listed)
++    }
++}
++
 +/// Drop enumerated serial ports that can never be a PM3 (same check as
 +/// `port_is_valid`: USB serial names only), so detection does not spend its
 +/// timeout on them.
@@ -35,16 +47,16 @@ index 3a8822b..9b03d7d 100644
  /// Score of a `tcp:` candidate: above every serial heuristic (max 10+50+30+30).
  const TCP_CANDIDATE_SCORE: u32 = 200;
  /// Score of a `ble:` candidate: below every serial port (they start at 10).
-@@ -2278,7 +2293,7 @@ mod tests {
+@@ -2278,7 +2301,7 @@ mod tests {
          is_safe_pm3_command_chain, is_t55xx_memory_cmd, pm3_error_line, rejected_command,
          validate_interactive_command,
      };
 -    use super::{acquire_port_lock, port_is_valid, wireless_candidate_score};
-+    use super::{acquire_port_lock, only_probeable_ports, port_is_valid, wireless_candidate_score};
++    use super::{acquire_port_lock, enumerated_or_fallback, only_probeable_ports, port_is_valid, wireless_candidate_score};
      use crate::probe::transport;
      use std::time::Duration;
  
-@@ -2292,6 +2307,35 @@ mod tests {
+@@ -2292,6 +2315,47 @@ mod tests {
          }
      }
  
@@ -75,6 +87,18 @@ index 3a8822b..9b03d7d 100644
 +                "COM3"
 +            ]
 +        );
++    }
++
++    #[test]
++    fn the_fallback_list_is_only_for_an_empty_enumeration() {
++        // Nothing listed (or listing failed): guess the usual names.
++        assert!(!enumerated_or_fallback(Vec::new()).is_empty());
++        // Only a Bluetooth port listed: nothing to probe, no guessing.
++        let only_bluetooth = vec![(10, "/dev/cu.Bluetooth-Incoming-Port".to_string())];
++        assert!(enumerated_or_fallback(only_bluetooth).is_empty());
++        // A real port listed: just that one.
++        let real = vec![(10, "/dev/cu.usbmodem14101".to_string())];
++        assert_eq!(enumerated_or_fallback(real).len(), 1);
 +    }
 +
      #[test]
