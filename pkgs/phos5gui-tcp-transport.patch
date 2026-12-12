@@ -624,10 +624,10 @@ index 2fac64d..e8cec71 100644
  }
 diff --git a/src-tauri/src/probe/transport.rs b/src-tauri/src/probe/transport.rs
 new file mode 100644
-index 0000000..dba9c21
+index 0000000..98377b7
 --- /dev/null
 +++ b/src-tauri/src/probe/transport.rs
-@@ -0,0 +1,468 @@
+@@ -0,0 +1,481 @@
 +//! Transport selection for direct NG access: USB serial or `tcp:<host>:<port>`.
 +//!
 +//! The PM5 BWM serves the same NG protocol over Wi-Fi (TCP, default port 18888)
@@ -798,11 +798,15 @@ index 0000000..dba9c21
 +/// `$HOME/.config/phos5gui/tcp-ports`. macOS uses the same `~/.config` layout
 +/// (not `~/Library/Application Support`), so one documented path works on
 +/// every Unix and no extra crate is needed to look up platform directories.
-+/// A relative `XDG_CONFIG_HOME` is ignored, as the XDG spec demands.
++/// The XDG spec treats an unset, empty or relative `XDG_CONFIG_HOME` as unset,
++/// so all three fall back to `$HOME/.config`. A relative `HOME` is refused too:
++/// the file would otherwise resolve against whatever the working directory
++/// happens to be, and Finder or Spotlight starts have an arbitrary one.
 +pub fn tcp_ports_file_path(xdg_config_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
-+    let base = match xdg_config_home.filter(|v| PathBuf::from(v).is_absolute()) {
++    let absolute = |v: &&str| PathBuf::from(*v).is_absolute();
++    let base = match xdg_config_home.filter(absolute) {
 +        Some(dir) => PathBuf::from(dir),
-+        None => PathBuf::from(home.filter(|v| !v.is_empty())?).join(".config"),
++        None => PathBuf::from(home.filter(absolute)?).join(".config"),
 +    };
 +    Some(base.join(TCP_PORTS_FILE))
 +}
@@ -1059,6 +1063,15 @@ index 0000000..dba9c21
 +            Some("/home/u/.config/phos5gui/tcp-ports")
 +        );
 +        assert_eq!(p(Some(""), Some("/Users/u")).as_deref(), Some("/Users/u/.config/phos5gui/tcp-ports"));
++        // Empty and "./x" style values count as unset too.
++        assert_eq!(
++            p(Some("./cfg"), Some("/home/u")).as_deref(),
++            Some("/home/u/.config/phos5gui/tcp-ports")
++        );
++        // Without an absolute base there is no file: never read from the cwd.
++        assert_eq!(p(Some("rel"), Some("relhome")), None);
++        assert_eq!(p(None, Some("")), None);
++        assert_eq!(p(None, None), None);
 +        assert_eq!(p(None, None), None);
 +        assert_eq!(p(None, Some("")), None);
 +    }
