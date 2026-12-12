@@ -4,9 +4,9 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
     proxmark5 = {
-      # v0.2.1 pins a proxmark3 client with the native CoreBluetooth transport
-      # (`-p ble:<name|UUID>`), the `pm5 bwm` command names and XDG paths.
-      url = "github:tioan/nix-proxmark5/v0.2.1";
+      # v0.2.2 pins a proxmark3 client with the native CoreBluetooth transport
+      # (`-p ble:<name|UUID>`), the `pm5 bwm` command names, XDG paths and core.sd() for Lua scripts.
+      url = "github:tioan/nix-proxmark5/v0.2.2";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
