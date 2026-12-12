@@ -94,10 +94,15 @@ rustPlatform.buildRustPackage (finalAttrs: {
   # from nix-proxmark5 v0.2.0 on) opens the BLE link itself, and the GUI's own
   # NG queries are relayed through it. It applies on top of the tcp-transport
   # patch and adds no crates, so cargoHash stays.
+  #
+  # The wifi-setup patch adds a Wi-Fi setup dialog to the BWM panel
+  # (`pm5 bwm wifi on|status|off` of the same client). It applies on top of
+  # the ble patch and adds no crates either.
   patches = [
     ./phos5gui-unix.patch
     ./phos5gui-tcp-transport.patch
     ./phos5gui-ble.patch
+    ./phos5gui-wifi-setup.patch
   ];
 
   cargoRoot = "src-tauri";
