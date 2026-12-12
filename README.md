@@ -12,7 +12,7 @@ Upstream ships only a Windows build, with a patched `proxmark3.exe`, its DLLs an
 | `overlays.default` | `pkgs.phos5gui` and `pkgs.proxmark3-pm5`, built against your nixpkgs |
 | `nixosModules.default` | `programs.phos5gui`: the GUI, the proxmark3 udev rules and group `dialout` for the users you name |
 
-Systems: `x86_64-linux`, `aarch64-linux`, `aarch64-darwin`. The x86_64-linux build is tested: it builds, the checks pass and the GUI starts (under Xvfb, no device). aarch64-darwin evaluates but has not been built yet.
+Systems: `x86_64-linux`, `aarch64-linux`, `aarch64-darwin`. Tested on x86_64-linux and aarch64-darwin: it builds, `nix flake check` passes and the GUI window comes up (without a PM5 attached). aarch64-linux evaluates but has not been built yet.
 
 ## Use
 

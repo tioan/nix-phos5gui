@@ -41,6 +41,7 @@
   gtk3,
   libsoup_3,
   openssl,
+  sqlite,
   systemdLibs,
   webkitgtk_4_1,
   proxmark3-pm5,
@@ -125,7 +126,12 @@ rustPlatform.buildRustPackage (finalAttrs: {
   ]
   ++ lib.optional stdenv.hostPlatform.isLinux wrapGAppsHook3;
 
-  buildInputs = lib.optionals stdenv.hostPlatform.isLinux [
+  # rusqlite links -lsqlite3: newer macOS SDKs in nixpkgs no longer ship
+  # the system's libsqlite3, so bring nixpkgs' on every platform.
+  buildInputs = [
+    sqlite
+  ]
+  ++ lib.optionals stdenv.hostPlatform.isLinux [
     glib
     glib-networking
     gtk3
