@@ -121,9 +121,14 @@ rustPlatform.buildRustPackage (finalAttrs: {
   # The tcp-transport patch lets the GUI reach a PM5 BWM over Wi-Fi
   # (`tcp:<host>:<port>`, default port 18888), see README. It applies on top
   # of the unix patch.
+  #
+  # The card-blink patch makes the PM5's LED blink green for 150 ms when a
+  # scan finds a card (USB only, off with $XDG_CONFIG_HOME/phos5gui/
+  # card-blink), see README. It applies on top of the tcp-transport patch.
   patches = [
     ./phos5gui-unix.patch
     ./phos5gui-tcp-transport.patch
+    ./phos5gui-card-blink.patch
   ];
 
   cargoRoot = "src-tauri";

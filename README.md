@@ -101,6 +101,17 @@ The GUI expects a PM5 with `CAPABILITIES_VERSION` 13 (`hw version`). If the PM5 
 
 Port 18888 is the default of `hw bwm wifi --port`: the client sends it to the BWM as the TCP listen port (`client/src/cmdbwm.c:304` and `:344-345`, proxmark3 `8a2ea65`, the revision pinned through nix-proxmark5), and the docs name it as the listen default (`doc/md/PM5_Start_Here/PM5-BWM-USAGE.md:344`, `:361`). A PM5 with BWM answered on 18888 in a test on 2026-12-12. If the BWM was set up with another `--port`, use that one in `tcp-ports`.
 
+`pkgs/phos5gui-card-blink.patch`, a short LED blink when a scan finds a card (on top of the tcp-transport patch):
+
+- when a scan finds a card, the PM5's RGB LED shows green for about 150 ms (`CMD_PM5_RGB_SET`, `[0, 255, 0]`), then `[0, 0, 0]`, which hands the LED back to the firmware;
+- on by default, because the point is feedback without looking at the screen, and it only ever touches a PM5 on a free USB port. It sends nothing to other devices, nothing over `tcp:` (the release is not verified there) and nothing while a `proxmark3` client uses the port; a failed blink is only logged and never changes the scan result;
+- off with a file `$XDG_CONFIG_HOME/phos5gui/card-blink` (else `~/.config/phos5gui/card-blink`, on macOS too) whose first word is `off` (`0`, `false`, `no` and `disabled` work too; `#` starts a comment):
+
+  ```sh
+  mkdir -p ~/.config/phos5gui
+  echo off > ~/.config/phos5gui/card-blink
+  ```
+
 `tauri.conf.json` is changed at build time: no Windows sidecar and DLLs, only the chosen firmware and the capabilities manifest as resources. The FPGA image comes from the client's own resources.
 
 ## Updating
