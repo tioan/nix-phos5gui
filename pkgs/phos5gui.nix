@@ -131,11 +131,15 @@ rustPlatform.buildRustPackage (finalAttrs: {
   # /dev/cu.Bluetooth-Incoming-Port, debug consoles) out of the detection
   # sweep: serialport lists every tty, and opening the Bluetooth one blocks
   # for the whole 3 s probe timeout on every run.
+  # The usb-first patch makes detection try USB ports before `tcp:` and
+  # `ble:` ones (tcp: used to come first, so a PM5 on USB and Wi-Fi at once
+  # was reached over Wi-Fi).
   patches = [
     ./phos5gui-unix.patch
     ./phos5gui-tcp-transport.patch
     ./phos5gui-ble.patch
     ./phos5gui-port-filter.patch
+    ./phos5gui-usb-first.patch
   ];
 
   cargoRoot = "src-tauri";
