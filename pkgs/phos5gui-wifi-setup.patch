@@ -1,34 +1,46 @@
 diff --git a/src-tauri/src/commands/pm5.rs b/src-tauri/src/commands/pm5.rs
-index d195985..e763962 100644
+index d195985..e830099 100644
 --- a/src-tauri/src/commands/pm5.rs
 +++ b/src-tauri/src/commands/pm5.rs
 @@ -6,6 +6,7 @@ use crate::pm5::fpga::FpgaStatus;
  use crate::pm5::hardware::{parse_factory_info, AntennaStatus, FactoryInfo};
  use crate::pm5::rgb_power::{PowerStatus, RgbStatus};
  use crate::pm5::update_pipeline::{self, UpdateCheckResult};
-+use crate::pm5::wifi::{self, LinkKind, WifiReport};
++use crate::pm5::wifi::{self, BlePairing, LinkKind, WifiReport};
  use crate::probe::ng_protocol;
  use tauri::{AppHandle, State};
  
-@@ -182,3 +183,59 @@ pub async fn pm5_session_stop(state: State<'_, ManagedPm5Session>) -> Result<(),
+@@ -182,3 +183,74 @@ pub async fn pm5_session_stop(state: State<'_, ManagedPm5Session>) -> Result<(),
      state.stop().await;
      Ok(())
  }
 +
-+/// The kind of link behind `port`, so the Wi-Fi dialog can warn about BLE
++/// The kind of link behind `port`, so the Wi-Fi dialog can tell BLE from USB
 +/// before the user types a password.
 +#[tauri::command]
 +pub fn bwm_wifi_link(port: String) -> LinkKind {
 +    wifi::link_kind(&port)
 +}
 +
++/// Whether the BWM requires pairing on its BLE link (`pm5 bwm ble status`).
++/// Without pairing the BLE link is unencrypted.
++#[tauri::command]
++pub async fn bwm_ble_pairing(app: AppHandle, port: String) -> Result<BlePairing, String> {
++    wifi::ble_pairing(&app, &port).await
++}
++
 +/// Join the BWM to a Wi-Fi network (`pm5 bwm wifi on --ssid ... --pwd ...`) over
 +/// the active link.
 +///
-+/// The password only lives in this call and in the client's argument list; it
-+/// is never logged (see `logging::redact_secrets`) and never stored. Over BLE
-+/// the link is unencrypted, so the call is refused unless the user has
-+/// acknowledged that in the dialog.
++/// The password only lives in this call and in the argument list of a one-shot
++/// client that runs with `--incognito`, so the client writes neither its
++/// history nor its session log. It is never logged by the GUI either (see
++/// `logging::redact_secrets`). While the client runs, the argument list is
++/// visible to other local users of this Mac (`ps`).
++///
++/// Over BLE the link is unencrypted unless the BWM requires pairing. The call
++/// is refused unless the BWM does, or the user has acknowledged the risk in the
++/// dialog. The BWM is asked here, not trusted from the frontend.
 +#[tauri::command]
 +pub async fn bwm_wifi_start(
 +    app: AppHandle,
@@ -37,10 +49,13 @@ index d195985..e763962 100644
 +    pwd: String,
 +    acknowledge_ble: bool,
 +) -> Result<WifiReport, String> {
-+    if wifi::link_kind(&port) == LinkKind::Ble && !acknowledge_ble {
++    if wifi::link_kind(&port) == LinkKind::Ble
++        && !acknowledge_ble
++        && wifi::ble_pairing(&app, &port).await? != BlePairing::Required
++    {
 +        return Err(
 +            "The BLE link is not encrypted unless the BWM requires pairing: the Wi-Fi password could be read by anyone nearby. \
-+             Use USB, or confirm that you accept this."
++             Use USB, require pairing first (`pm5 bwm ble pairing --on -k <pin>`), or confirm that you accept this."
 +                .to_string(),
 +        );
 +    }
@@ -71,14 +86,15 @@ index d195985..e763962 100644
 +    }
 +}
 diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
-index b616879..9dbe698 100644
+index b616879..42846f5 100644
 --- a/src-tauri/src/lib.rs
 +++ b/src-tauri/src/lib.rs
-@@ -178,6 +178,11 @@ pub fn run() {
+@@ -178,6 +178,12 @@ pub fn run() {
              commands::pm5::pm5_session_start,
              commands::pm5::pm5_session_send,
              commands::pm5::pm5_session_stop,
 +            commands::pm5::bwm_wifi_link,
++            commands::pm5::bwm_ble_pairing,
 +            commands::pm5::bwm_wifi_start,
 +            commands::pm5::bwm_wifi_status,
 +            commands::pm5::bwm_wifi_stop,
@@ -161,7 +177,7 @@ index 29a54d8..2fbb16b 100644
      fn session_log_is_created_and_written() {
          let dir = std::env::temp_dir().join("phosphor-logger-test");
 diff --git a/src-tauri/src/pm3/connection.rs b/src-tauri/src/pm3/connection.rs
-index 2292faa..8c7bc22 100644
+index 2292faa..b9655cc 100644
 --- a/src-tauri/src/pm3/connection.rs
 +++ b/src-tauri/src/pm3/connection.rs
 @@ -30,6 +30,9 @@ pub struct Pm3OutputPayload {
@@ -174,7 +190,47 @@ index 2292faa..8c7bc22 100644
      for line in text.lines() {
          let trimmed = line.trim();
          if trimmed.is_empty() {
-@@ -687,6 +690,19 @@ pub async fn run_command(app: &AppHandle, port: &str, cmd: &str) -> Result<Strin
+@@ -275,6 +278,30 @@ pub async fn run_t55xx_memory_command(
+     }
+ }
+ 
++/// Whether a command must not reach the client's history and session log.
++///
++/// `pm5 bwm wifi on` carries the Wi-Fi password (`--pwd`). The client writes
++/// every command line to `history.txt` and to its session log in its state
++/// directory; `--incognito` stops both.
++fn needs_incognito(cmd: &str) -> bool {
++    cmd.contains("--pwd") || cmd.trim_start().starts_with("pm5 bwm wifi on")
++}
++
++/// The arguments of a one-shot client run, `proxmark3 -p <port> -f -c <cmd>`.
++///
++/// `--incognito` goes first, before `-f`: the client reads its options in
++/// order, and with `-f --incognito` a log file is still created (checked on
++/// hardware, nixlab#1216). Every one-shot spawn builds its arguments here, so
++/// no path can forget it.
++fn one_shot_args<'a>(port: &'a str, cmd: &'a str) -> Vec<&'a str> {
++    let mut args = Vec::with_capacity(6);
++    if needs_incognito(cmd) {
++        args.push("--incognito");
++    }
++    args.extend(["-p", port, "-f", "-c", cmd]);
++    args
++}
++
+ async fn execute_pm3(
+     app: &AppHandle,
+     port: &str,
+@@ -343,7 +370,7 @@ async fn execute_pm3(
+         let output_future = app
+             .shell()
+             .command(scope_name)
+-            .args(["-p", port, "-f", "-c", cmd])
++            .args(one_shot_args(port, cmd))
+             .current_dir(get_dumps_dir())
+             .output();
+ 
+@@ -687,6 +714,19 @@ pub async fn run_command(app: &AppHandle, port: &str, cmd: &str) -> Result<Strin
      } else {
          PM3_COMMAND_TIMEOUT
      };
@@ -194,6 +250,70 @@ index 2292faa..8c7bc22 100644
      emit_output(app, &format!("pm3 --> {}", cmd), false);
      match execute_pm3(app, port, cmd, wait, false).await {
          Ok(output) => {
+@@ -2025,7 +2065,7 @@ async fn run_binary_direct(
+         const CREATE_NO_WINDOW: u32 = 0x08000000;
+ 
+         let mut std_command = std::process::Command::new(&binary_path);
+-        std_command.args(&["-p", port, "-f", "-c", cmd]);
++        std_command.args(one_shot_args(port, cmd));
+         std_command.creation_flags(CREATE_NO_WINDOW);
+         std_command.stdout(std::process::Stdio::piped());
+         std_command.stderr(std::process::Stdio::piped());
+@@ -2103,7 +2143,7 @@ async fn run_binary_direct(
+     #[cfg(not(target_os = "windows"))]
+     {
+         let mut command = tokio::process::Command::new(&binary_path);
+-        command.args(&["-p", port, "-f", "-c", cmd]);
++        command.args(one_shot_args(port, cmd));
+         // See the Windows branch above: without this a timed-out PM3 child is
+         // orphaned and keeps holding the serial port.
+         command.kill_on_drop(true);
+@@ -2220,7 +2260,7 @@ async fn try_sidecar_silent(
+ 
+     let dumps_dir = get_dumps_dir();
+     let output_future = sidecar
+-        .args(["-p", port, "-f", "-c", cmd])
++        .args(one_shot_args(port, cmd))
+         .current_dir(&dumps_dir)
+         .output();
+ 
+@@ -2305,6 +2345,36 @@ mod tests {
+     use crate::probe::transport;
+     use std::time::Duration;
+ 
++    #[test]
++    fn wifi_bring_up_runs_incognito_and_before_the_f_flag() {
++        let cmd = r#"pm5 bwm wifi on --ssid "Home" --pwd "secret""#;
++        assert_eq!(
++            super::one_shot_args("/dev/cu.usbmodem1", cmd),
++            ["--incognito", "-p", "/dev/cu.usbmodem1", "-f", "-c", cmd]
++        );
++        let args = super::one_shot_args("ble:Proxmark5", cmd);
++        let incognito = args.iter().position(|a| *a == "--incognito").unwrap();
++        let f = args.iter().position(|a| *a == "-f").unwrap();
++        assert!(incognito < f, "with -f first the client still creates a log file");
++    }
++
++    #[test]
++    fn open_network_bring_up_is_incognito_too() {
++        let cmd = r#"pm5 bwm wifi on --ssid "Cafe""#;
++        assert_eq!(super::one_shot_args("tcp:10.0.0.2:18888", cmd)[0], "--incognito");
++    }
++
++    #[test]
++    fn other_commands_keep_their_arguments() {
++        for cmd in ["hw version", "pm5 bwm wifi status", "pm5 bwm wifi off", "pm5 bwm ble status"] {
++            assert_eq!(
++                super::one_shot_args("/dev/cu.usbmodem1", cmd),
++                ["-p", "/dev/cu.usbmodem1", "-f", "-c", cmd]
++            );
++        }
++    }
++
++
+     #[test]
+     fn port_check_takes_ble_names_and_uuids_only_in_the_known_spelling() {
+         assert!(port_is_valid("ble:Proxmark5"));
 diff --git a/src-tauri/src/pm5/mod.rs b/src-tauri/src/pm5/mod.rs
 index a9486de..0e61ec8 100644
 --- a/src-tauri/src/pm5/mod.rs
@@ -205,10 +325,10 @@ index a9486de..0e61ec8 100644
 +pub mod wifi;
 diff --git a/src-tauri/src/pm5/wifi.rs b/src-tauri/src/pm5/wifi.rs
 new file mode 100644
-index 0000000..70051de
+index 0000000..5ef5f77
 --- /dev/null
 +++ b/src-tauri/src/pm5/wifi.rs
-@@ -0,0 +1,546 @@
+@@ -0,0 +1,631 @@
 +//! Wi-Fi setup of the PM5 BWM: build the `pm5 bwm wifi` commands and read the
 +//! client's answer.
 +//!
@@ -367,6 +487,45 @@ index 0000000..70051de
 +
 +pub fn build_stop_command() -> String {
 +    "pm5 bwm wifi off".to_string()
++}
++
++pub fn build_ble_status_command() -> String {
++    "pm5 bwm ble status".to_string()
++}
++
++/// Whether the BWM makes a BLE client pair (passkey) before it talks to it.
++/// Without pairing the link is unencrypted and anyone in range can connect.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
++#[serde(rename_all = "snake_case")]
++pub enum BlePairing {
++    Required,
++    NotRequired,
++    /// The client printed no pairing line (old BWM firmware, error). Treated
++    /// like `NotRequired` wherever it matters: warn.
++    Unknown,
++}
++
++// The pairing line of `pm5 bwm ble status` (`ble_print_status` in `cmdbwm.c`):
++// `[=] Pairing............. required, passkey 123456` or `... not required`.
++// Anchored like the Wi-Fi state line, so an SSID or a device name cannot fake it.
++static PAIRING_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
++    Regex::new(r"^\s*\[[^\]]*\]\s*Pairing\.{2,}\s*(not required|required)\b").expect("bad pairing regex")
++});
++
++/// Read the pairing state from the output of `pm5 bwm ble status`.
++pub fn parse_ble_pairing(output: &str) -> BlePairing {
++    let clean = strip_ansi(output);
++    let mut found = BlePairing::Unknown;
++    for line in clean.lines() {
++        if let Some(caps) = PAIRING_LINE_RE.captures(line) {
++            found = if &caps[1] == "required" {
++                BlePairing::Required
++            } else {
++                BlePairing::NotRequired
++            };
++        }
++    }
++    found
 +}
 +
 +/// The BWM's Wi-Fi state as the client prints it (`bwm_print_wifi_state`).
@@ -539,9 +698,55 @@ index 0000000..70051de
 +    }
 +}
 +
++/// Ask the BWM over `port` whether BLE pairing is required.
++pub async fn ble_pairing(app: &AppHandle, port: &str) -> Result<BlePairing, String> {
++    match connection::run_command_with_timeout(app, port, &build_ble_status_command(), QUERY_TIMEOUT)
++        .await
++    {
++        Ok(output) => Ok(parse_ble_pairing(&output)),
++        Err(e) => Err(redact_secrets(&e.to_string())),
++    }
++}
++
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
++
++    #[test]
++    fn reads_the_pairing_state_of_the_ble_status() {
++        let required = "[=] Pairing............. required, passkey 482913\n";
++        let default_key = "[=] Pairing............. required, passkey 123456 ( default )\n";
++        let open = "[=] Pairing............. not required, anyone in range can connect\n";
++        let open_but_off = "[=] Pairing............. not required\n";
++        assert_eq!(parse_ble_pairing(required), BlePairing::Required);
++        assert_eq!(parse_ble_pairing(default_key), BlePairing::Required);
++        assert_eq!(parse_ble_pairing(open), BlePairing::NotRequired);
++        assert_eq!(parse_ble_pairing(open_but_off), BlePairing::NotRequired);
++    }
++
++    #[test]
++    fn reads_the_pairing_state_through_colour_codes() {
++        let open = "[=] Pairing............. \x1b[1;31mnot required\x1b[0m, anyone in range can connect\n";
++        let required = "[=] Pairing............. \x1b[1;32mrequired\x1b[0m, passkey \x1b[1;33m482913\x1b[0m\n";
++        assert_eq!(parse_ble_pairing(open), BlePairing::NotRequired);
++        assert_eq!(parse_ble_pairing(required), BlePairing::Required);
++    }
++
++    #[test]
++    fn no_pairing_line_is_unknown_and_cannot_be_faked() {
++        assert_eq!(parse_ble_pairing(""), BlePairing::Unknown);
++        assert_eq!(parse_ble_pairing("[+] BLE................. on, connected\n"), BlePairing::Unknown);
++        // A device name that looks like a pairing line is not a pairing line.
++        assert_eq!(
++            parse_ble_pairing("[=] Name................ Pairing............. required\n"),
++            BlePairing::Unknown
++        );
++    }
++
++    #[test]
++    fn the_ble_status_command_is_the_plain_subcommand() {
++        assert_eq!(build_ble_status_command(), "pm5 bwm ble status");
++    }
 +
 +    #[test]
 +    fn builds_a_quoted_command_with_ssid_and_password() {
@@ -876,15 +1081,17 @@ index 0f2dd89..7c69d12 100644
  }
 diff --git a/src/components/panels/WifiSetupDialog.tsx b/src/components/panels/WifiSetupDialog.tsx
 new file mode 100644
-index 0000000..0b09952
+index 0000000..985a3f0
 --- /dev/null
 +++ b/src/components/panels/WifiSetupDialog.tsx
-@@ -0,0 +1,310 @@
+@@ -0,0 +1,348 @@
 +import { useCallback, useEffect, useRef, useState } from 'react';
 +import { invoke } from '@tauri-apps/api/core';
 +import { useWizard } from '../../hooks/useWizard';
 +
 +type LinkKind = 'usb' | 'ble' | 'wifi';
++/** Mirrors `pm5::wifi::BlePairing` on the Rust side. */
++type BlePairing = 'required' | 'not_required' | 'unknown';
 +type WifiStateName =
 +  | 'off'
 +  | 'connecting'
@@ -953,7 +1160,9 @@ index 0000000..0b09952
 + * `tcp:<ip>:<port>` address.
 + *
 + * The password is held in component state only while the dialog is open and is
-+ * cleared as soon as it has been sent. It is never written to storage or logs.
++ * cleared as soon as it has been sent. The backend sends it to a one-shot client
++ * that runs with `--incognito`, so neither the GUI nor the client writes it to a
++ * log or history file.
 + */
 +export function WifiSetupDialog({ port, onClose }: WifiSetupDialogProps) {
 +  const wizard = useWizard();
@@ -961,6 +1170,8 @@ index 0000000..0b09952
 +  const [ssid, setSsid] = useState('');
 +  const [pwd, setPwd] = useState('');
 +  const [acknowledgeBle, setAcknowledgeBle] = useState(false);
++  // Only asked on a BLE link. `null` while the question is open.
++  const [pairing, setPairing] = useState<BlePairing | null>(null);
 +  const [busy, setBusy] = useState(false);
 +  const [report, setReport] = useState<WifiReport | null>(null);
 +  const [error, setError] = useState<string | null>(null);
@@ -979,6 +1190,22 @@ index 0000000..0b09952
 +      cancelled = true;
 +    };
 +  }, [port]);
++
++  useEffect(() => {
++    if (link !== 'ble') return;
++    let cancelled = false;
++    // An unanswered or failed question counts as "unknown": warn.
++    invoke<BlePairing>('bwm_ble_pairing', { port })
++      .then((state) => {
++        if (!cancelled) setPairing(state);
++      })
++      .catch(() => {
++        if (!cancelled) setPairing('unknown');
++      });
++    return () => {
++      cancelled = true;
++    };
++  }, [link, port]);
 +
 +  useEffect(() => {
 +    ssidRef.current?.focus();
@@ -1006,7 +1233,11 @@ index 0000000..0b09952
 +
 +  const isBle = link === 'ble';
 +  const isWifi = link === 'wifi';
-+  const canStart = !busy && link !== null && ssid.length > 0 && (!isBle || acknowledgeBle);
++  // A BLE link is only safe for the password when the BWM requires pairing.
++  const bleChecking = isBle && pairing === null;
++  const bleOpen = isBle && pairing !== null && pairing !== 'required';
++  const canStart =
++    !busy && link !== null && !bleChecking && ssid.length > 0 && (!bleOpen || acknowledgeBle);
 +
 +  const start = () =>
 +    run(async () => {
@@ -1072,13 +1303,25 @@ index 0000000..0b09952
 +          Link: {link ? LINK_TEXT[link] : '...'} · {port}
 +        </div>
 +
-+        {isBle && (
++        {bleChecking && (
++          <div style={{ color: 'var(--green-dim)', fontSize: '12px' }} aria-live="polite">
++            Checking whether the BWM requires BLE pairing...
++          </div>
++        )}
++        {isBle && pairing === 'required' && (
++          <div style={{ color: 'var(--green-dim)', fontSize: '12px' }}>
++            The BWM requires pairing on its BLE link.
++          </div>
++        )}
++        {bleOpen && (
 +          <div
 +            role="alert"
 +            style={{ color: 'var(--amber)', border: '1px solid var(--amber)', padding: '6px 8px', fontSize: '12px' }}
 +          >
-+            [!] The Bluetooth LE link is not encrypted unless the BWM requires pairing. Anyone nearby could read the
-+            Wi-Fi password while it is sent. Connect the Proxmark5 with USB for this step if you can.
++            [!] The BWM does not require pairing{pairing === 'unknown' ? ' (or it could not be read)' : ''}, so the
++            Bluetooth LE link is not encrypted. Anyone nearby could read the Wi-Fi password while it is sent. Connect
++            the Proxmark5 with USB for this step, or require pairing first with{' '}
++            <code>pm5 bwm ble pairing --on -k &lt;pin&gt;</code>.
 +            <label style={{ display: 'flex', gap: '6px', marginTop: '6px', alignItems: 'center' }}>
 +              <input
 +                type="checkbox"
