@@ -180,6 +180,11 @@ Not verified: the dialog in a running GUI and the commands against a real BWM.
 - a `ble:` candidate gets 45 s instead of 9 s during detection, and the terminal says so ("If macOS asks for the BWM's passkey, enter it"). `ble:` ports are tried last, after USB and `tcp:`, and only if configured, so every other detection keeps its short timeout;
 - the error text for "no device answered" names the transport: with a `tcp:` or `ble:` port in play it gives Wi-Fi and BLE hints (device on, same network, passkey, one BLE client at a time) instead of PC mode advice; the terminal and the error screen drop the Windows-only steps (Device Manager, CH340, `proxmark3.exe`) on other systems.
 
+`pkgs/phos5gui-quiet-logs.patch`, a clean session log and no log-file flood:
+
+- the output of a command is written to the session log once, in its "raw output" block; the extra `[out]` lines are gone (the terminal panel still shows it). Messages that are not command output are logged as before;
+- the clients the GUI starts to relay its own NG queries over `ble:` (the BWM panel polls every 5 s) run with `--incognito` before `-f`, so they leave no history and no new file in `~/.local/state/proxmark3/logs/`. Commands the user triggers log as before.
+
 `tauri.conf.json` is changed at build time: no Windows sidecar and DLLs, only the chosen firmware and the capabilities manifest as resources. The FPGA image comes from the client's own resources.
 
 ## Updating
