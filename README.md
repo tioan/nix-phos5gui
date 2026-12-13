@@ -67,6 +67,18 @@ programs.phos5gui.firmwareVariants = [ "bwm" ];
 
 The GUI expects a PM5 with `CAPABILITIES_VERSION` 13 (`hw version`). If the PM5 still runs firmware from another build, such as upstream's Windows release, flash the matching firmware first, from the GUI or with nix-proxmark5's `pm3-flash-bootrom` and `pm3-flash-fullimage`.
 
+## Wi-Fi and Bluetooth LE
+A PM5 BWM can be used without a cable. This is the short version for users; the patch notes under "Changes to upstream" have the details.
+- Wi-Fi: add `tcp:<host>:<port>` to `PHOSPHOR_TCP_PORTS` or to `$XDG_CONFIG_HOME/phos5gui/tcp-ports` (else `~/.config/phos5gui/tcp-ports`). Port 18888 is the default of `pm5 bwm wifi on --port`; if you set another one on the BWM, use that. 18888 is taken from the client source and docs, not measured on a device.
+- Bluetooth LE: add `ble:<name|UUID>` to the same two places, for example `ble:Proxmark5`. The `proxmark3` client from nix-proxmark5 v0.2.0 opens the port itself. There is no bridge script and no extra Bluetooth crate.
+- Wi-Fi setup: the "WI-FI SETUP" button in the BWM panel runs `pm5 bwm wifi on|status|off` over the active link and offers to switch to the `tcp:` address it finds. Add that address to `tcp-ports` to keep it after the GUI exits.
+- Flashing firmware, bootrom and FPGA works over USB only. Over `tcp:` and `ble:` the GUI refuses it.
+- macOS asks for Bluetooth access the first time a `ble:` port is used. Allow it for the app that started the GUI (Terminal, or the `.app`). If you denied it, switch it on again under System Settings, Privacy & Security, Bluetooth.
+- A BLE link is not encrypted unless the BWM requires pairing. Turn pairing on with `pm5 bwm ble pairing --on -k <pin>` (check it with `pm5 bwm ble status`). The setup dialog asks the BWM: without pairing it warns and sends the Wi-Fi password only after you confirm. Do the Wi-Fi setup over USB if you can.
+- The Wi-Fi password is not kept: the GUI does not log it, and `pm5 bwm wifi on` runs as its own client with `--incognito`, so the client writes it neither to its history nor to its session log. While that client runs, the password is visible in its argument list to other local users (`ps`).
+
+What was tested on a PM5 with BWM from macOS (2026-12-12): `tcp:` over Wi-Fi, `ble:` with the client's own BLE support, and the macOS Bluetooth prompt. Not yet tested on hardware: the Wi-Fi setup dialog and its `--incognito` client run.
+
 ## Changes to upstream
 
 `pkgs/phos5gui-unix.patch`, needed because upstream only builds and runs on Windows (to be offered upstream):
@@ -113,6 +125,12 @@ Port 18888 is the default of `pm5 bwm wifi on --port` (`hw bwm wifi --port` in c
 - firmware, bootrom and FPGA flashing is refused over BLE, like over `tcp:`;
 - adds `src-tauri/Info.plist` with `NSBluetoothAlwaysUsageDescription`, which Tauri merges into the macOS bundle. macOS ties a child process's Bluetooth access to the app that started it, so the app's bundle needs the key for the spawned client; an app without it is ended by the system at the first Bluetooth use.
 Not verified: BLE on hardware, the relay script against a real client (the Lua binding is used as documented in the client source), `script run` with the relay script inside a real session, and the Info.plist in a macOS bundle.
+`pkgs/phos5gui-wifi-setup.patch`, to set up the BWM's Wi-Fi from the GUI (not yet tested on hardware). It applies on top of the usb-first patch, adds no crates and so leaves `cargoHash` alone. It needs the `proxmark3` client of nix-proxmark5 v0.2.0, whose command tree is `pm5 bwm wifi on|status|off` (checked in `cmdbwm.c` of proxmark3 df01f8a); the older `hw bwm wifi --ssid` spelling is not supported.
+- adds a "WI-FI SETUP" button to the BWM panel. The dialog runs `pm5 bwm wifi on --ssid ... --pwd ...`, `pm5 bwm wifi status` and `pm5 bwm wifi off` over the active link (USB, `ble:` or `tcp:`), shows the state and the IP, and offers to switch to `tcp:<ip>:<port>`. The port comes from the client's hint line (18888 by default); `status` does not print it, so a server on another port is only found right after the bring-up. A UDP server is never offered, the GUI has no `udp:` transport. The switch is valid until the GUI exits; add the address to `tcp-ports` to keep it;
+- over BLE the dialog asks the BWM first (`pm5 bwm ble status`). If the BWM requires pairing, there is no warning. Otherwise (pairing not required, or the answer cannot be read) it warns that the link is not encrypted, points to `pm5 bwm ble pairing --on -k <pin>`, and the backend refuses to send the password until the user has confirmed it. Prefer USB for the setup;
+- the password is never written to the GUI's log or to the client's files. It lives in the dialog's state until it has been sent. `pm5 bwm wifi on` runs as its own one-shot client with `--incognito` before `-f`, never through the interactive session, so the client keeps the command out of its history and session log (without `--incognito` both would hold the password in plain text). `--pwd <value>` is also blanked in the GUI's session log, the terminal panel and error messages. While that client runs, the password is in its argument list and visible to other local users of the Mac (`ps`). SSID and password are quoted with the one quote kind they do not contain. Values with `;`, control characters, both quote kinds, or `~` as a path (`~`, `~/...`, which the client expands to the home directory) are refused with a message that does not repeat the value;
+- the SSID is limited to 32 bytes and the password to 63, as in 802.11 and the client's buffers; an empty password means an open network.
+Not verified: the dialog in a running GUI, the commands against a real BWM and whether the Wi-Fi configuration survives a power cycle.
 
 `pkgs/phos5gui-card-blink.patch`, a short LED blink when a scan finds a card (on top of the usb-first patch):
 

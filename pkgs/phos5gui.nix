@@ -135,15 +135,20 @@ rustPlatform.buildRustPackage (finalAttrs: {
   # `ble:` ones (tcp: used to come first, so a PM5 on USB and Wi-Fi at once
   # was reached over Wi-Fi).
   #
+  # The wifi-setup patch adds a Wi-Fi setup dialog to the BWM panel
+  # (`pm5 bwm wifi on|status|off` of the same client). It applies on top of
+  # the usb-first patch and adds no crates either.
+  #
   # The card-blink patch makes the PM5's LED flash green three times when a
   # scan finds a card (USB and tcp:, opt-in: on with
-  # `on` in $XDG_CONFIG_HOME/phos5gui/card-blink), see README. It applies on top of the usb-first patch.
+  # `on` in $XDG_CONFIG_HOME/phos5gui/card-blink), see README. It applies on top of the wifi-setup patch.
   patches = [
     ./phos5gui-unix.patch
     ./phos5gui-tcp-transport.patch
     ./phos5gui-ble.patch
     ./phos5gui-port-filter.patch
     ./phos5gui-usb-first.patch
+    ./phos5gui-wifi-setup.patch
     ./phos5gui-card-blink.patch
   ];
 
