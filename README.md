@@ -108,7 +108,7 @@ What was tested on a PM5 with BWM from macOS (2026-12-12): `tcp:` over Wi-Fi, `b
   echo 'tcp:192.168.1.77:18888' > ~/.config/phos5gui/tcp-ports
   ```
 
-- skips a `tcp:` candidate that does not accept a connection within 1.5 s, so a switched-off BWM costs one short wait per scan instead of the full tripled detect timeout (about 9 s); a host name such as `Proxmark5.local` gets up to 6 s more for the lookup, because macOS took 4-5 s to resolve the BWM's mDNS name. The GUI keeps a resolved address for 60 s (and looks it up again after a failed connection), so the panels' polls are not slowed down; every `proxmark3` call still resolves the name itself, so an IP address is faster where it is fixed;
+- skips a `tcp:` candidate that does not accept a connection within 1.5 s, so a switched-off BWM costs one short wait per scan instead of the full tripled detect timeout (about 9 s); a host name such as `Proxmark5.local` gets up to 6 s more for the lookup, because macOS took 4-5 s to resolve the BWM's mDNS name. The GUI resolves a name once per app start and keeps the address until a connection to it fails (see the tcp-resolve-once patch below), so the panels' polls and every spawned `proxmark3` call are not slowed down by the lookup;
 - timeouts are three times longer on `tcp:` links;
 - firmware, bootrom and FPGA flashing is refused unless the PM5 is connected over USB.
 
