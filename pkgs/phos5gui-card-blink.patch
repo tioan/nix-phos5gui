@@ -43,13 +43,13 @@ index 050319c..7a4aa5f 100644
          }
          None => {
 diff --git a/src-tauri/src/pm3/connection.rs b/src-tauri/src/pm3/connection.rs
-index 3b63d0b..a342800 100644
+index b55daf8..175523c 100644
 --- a/src-tauri/src/pm3/connection.rs
 +++ b/src-tauri/src/pm3/connection.rs
-@@ -1150,15 +1150,32 @@ pub async fn send_interactive_command(
+@@ -1168,6 +1168,11 @@ pub async fn send_interactive_command(
  /// `send` serialises commands through the inner async mutex.
  pub struct ManagedPm5Session {
-     session: tokio::sync::Mutex<Option<Pm5Session>>,
+     session: Arc<tokio::sync::Mutex<Option<Pm5Session>>>,
 +    /// `transport::lock_key` of the port the session's client has open. The
 +    /// port lock is only held while spawning, so while a session runs the lock
 +    /// is free although the client owns the link; direct NG writers (the card
@@ -57,10 +57,11 @@ index 3b63d0b..a342800 100644
 +    active_port: Mutex<Option<String>>,
  }
  
- impl ManagedPm5Session {
+ /// Longest an NG query waits for the session: a command that is running
+@@ -1226,9 +1231,21 @@ impl ManagedPm5Session {
      pub fn new() -> Self {
          Self {
-             session: tokio::sync::Mutex::new(None),
+             session: Arc::new(tokio::sync::Mutex::new(None)),
 +            active_port: Mutex::new(None),
          }
      }
@@ -78,30 +79,35 @@ index 3b63d0b..a342800 100644
 +
      /// Start (or replace) the interactive session for `port`.
      pub async fn start(&self, port: &str) -> Result<(), AppError> {
-         let _port_guard = acquire_port_lock(port, PM3_COMMAND_TIMEOUT).await?;
-@@ -1168,6 +1185,7 @@ impl ManagedPm5Session {
-             old.stop().await;
+         if transport::is_ble_port(port) {
+@@ -1259,6 +1276,7 @@ impl ManagedPm5Session {
+         } else {
+             release_ble_link();
          }
-         *guard = Some(session);
 +        self.set_active_port(Some(port));
          Ok(())
      }
  
-@@ -1185,6 +1203,7 @@ impl ManagedPm5Session {
-         if let Some(session) = self.session.lock().await.take() {
+@@ -1273,6 +1291,7 @@ impl ManagedPm5Session {
              session.stop().await;
          }
+         release_ble_link();
 +        self.set_active_port(None);
      }
  }
  
-@@ -2175,9 +2194,23 @@ mod tests {
+@@ -2308,7 +2327,7 @@ mod tests {
      use super::{
          friendly_exit_code, interpret_pm3_result, is_banner_only, is_card_dependent,
          is_safe_pm3_command_chain, is_t55xx_memory_cmd, pm3_error_line, rejected_command,
 -        validate_interactive_command,
 +        validate_interactive_command, ManagedPm5Session,
      };
+     use super::{acquire_port_lock, enumerated_or_fallback, only_probeable_ports, order_candidates, port_is_valid, wireless_candidate_score};
+     use crate::probe::transport;
+@@ -2419,6 +2438,20 @@ mod tests {
+         drop(first);
+     }
  
 +    #[test]
 +    fn session_reports_the_port_its_client_has_open() {
@@ -122,10 +128,10 @@ index 3b63d0b..a342800 100644
          assert!(validate_interactive_command("hw version").is_ok());
 diff --git a/src-tauri/src/probe/card_blink.rs b/src-tauri/src/probe/card_blink.rs
 new file mode 100644
-index 0000000..5da8beb
+index 0000000..487b0ea
 --- /dev/null
 +++ b/src-tauri/src/probe/card_blink.rs
-@@ -0,0 +1,327 @@
+@@ -0,0 +1,340 @@
 +//! Short LED blink on the PM5 when a scan has found a card.
 +//!
 +//! The GUI sets the antenna RGB LED with CMD_PM5_RGB_SET (0x0178, payload
@@ -145,8 +151,9 @@ index 0000000..5da8beb
 +//! only while it spawns).
 +//!
 +//! Setting: `$XDG_CONFIG_HOME/phos5gui/card-blink` (`~/.config/phos5gui/
-+//! card-blink`, on macOS too). The blink is on by default; a file whose first
-+//! word is `off`, `0`, `false`, `no` or `disabled` turns it off. `#` starts a
++//! card-blink`, on macOS too). The blink is opt-in: it is off without the
++//! file, with an empty file and with an unknown word. Only a file whose first
++//! word is `on`, `1`, `true`, `yes` or `enabled` turns it on. `#` starts a
 +//! comment.
 +use std::io::{Read, Write};
 +use std::path::PathBuf;
@@ -177,8 +184,8 @@ index 0000000..5da8beb
 +    build_ng_frame(CMD_PM5_RGB_SET, &rgb)
 +}
 +
-+/// Whether the settings file text leaves the blink on. Empty text, an unknown
-+/// word and a missing file all mean on.
++/// Whether the settings file text turns the blink on. Empty text, an unknown
++/// word and a missing file all mean off.
 +pub fn parse_setting(text: &str) -> bool {
 +    let word = text
 +        .lines()
@@ -186,9 +193,9 @@ index 0000000..5da8beb
 +        .find(|line| !line.is_empty())
 +        .and_then(|line| line.split_whitespace().next())
 +        .map(str::to_ascii_lowercase);
-+    !matches!(
++    matches!(
 +        word.as_deref(),
-+        Some("off" | "0" | "false" | "no" | "disabled")
++        Some("on" | "1" | "true" | "yes" | "enabled")
 +    )
 +}
 +
@@ -203,7 +210,7 @@ index 0000000..5da8beb
 +        std::env::var("HOME").ok().as_deref(),
 +    )
 +    .and_then(|path| std::fs::read_to_string(path).ok())
-+    .map_or(true, |text| parse_setting(&text))
++    .is_some_and(|text| parse_setting(&text))
 +}
 +
 +/// The frontend treats a model as a PM5 when it contains "PM5" or
@@ -300,15 +307,27 @@ index 0000000..5da8beb
 +    }
 +
 +    #[test]
-+    fn setting_defaults_to_on_and_reads_off_words() {
-+        assert!(parse_setting(""));
-+        assert!(parse_setting("on\n"));
-+        assert!(parse_setting("# off\n"));
-+        assert!(parse_setting("maybe"));
++    fn setting_defaults_to_off_and_reads_on_words() {
++        assert!(!parse_setting(""));
 +        assert!(!parse_setting("off\n"));
-+        assert!(!parse_setting("# blink\n  OFF  # not now\n"));
++        assert!(!parse_setting("# on\n"));
++        assert!(!parse_setting("maybe"));
 +        assert!(!parse_setting("0"));
 +        assert!(!parse_setting("false"));
++        assert!(parse_setting("on\n"));
++        assert!(parse_setting("# blink\n  ON  # please\n"));
++        assert!(parse_setting("1"));
++        assert!(parse_setting("true"));
++        assert!(parse_setting("yes"));
++        assert!(parse_setting("enabled"));
++    }
++
++    #[test]
++    fn a_missing_setting_file_means_off() {
++        let dir = std::env::temp_dir().join("phos5gui-card-blink-missing-test");
++        let path = setting_file_path(dir.to_str(), Some("/nonexistent-home"));
++        let read = path.and_then(|p| std::fs::read_to_string(p).ok());
++        assert!(!read.is_some_and(|text| parse_setting(&text)));
 +    }
 +
 +    #[test]
@@ -454,11 +473,12 @@ index 0000000..5da8beb
 +    }
 +}
 diff --git a/src-tauri/src/probe/mod.rs b/src-tauri/src/probe/mod.rs
-index d6cdf27..ac6f6ac 100644
+index b33cc29..a309cfe 100644
 --- a/src-tauri/src/probe/mod.rs
 +++ b/src-tauri/src/probe/mod.rs
-@@ -1,3 +1,4 @@
+@@ -1,4 +1,5 @@
  pub mod capabilities;
 +pub mod card_blink;
+ pub mod client_ng;
  pub mod ng_protocol;
  pub mod transport;

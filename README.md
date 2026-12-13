@@ -75,7 +75,7 @@ The GUI expects a PM5 with `CAPABILITIES_VERSION` 13 (`hw version`). If the PM5 
 - accepts macOS's `/dev/cu.usbmodem*` ports: detection picks them, and every command was then refused as "Invalid port";
 - puts the executable's directory first on PATH, so a `.app` started from Finder finds the client next to it;
 - finds the firmware in a macOS `.app`'s `Contents/Resources`;
-- writes logs and dumps to `$XDG_STATE_HOME/phos5gui` when the directory next to the executable is read-only, adds `PHOSPHOR_DUMPS_DIR`, and creates the log directory;
+- always writes logs and dumps to `$XDG_STATE_HOME/phos5gui`, never next to the executable (Home Manager copies the `.app` writable into `~/Applications`), adds `PHOSPHOR_DUMPS_DIR`, and creates the log directory;
 - names `proxmark3`, not `proxmark3.exe`, in the log header;
 - keeps the card history in `$XDG_DATA_HOME/phos5gui` and moves an existing one over;
 - ignores empty or relative `XDG_*` values;
@@ -88,7 +88,7 @@ The GUI expects a PM5 with `CAPABILITIES_VERSION` 13 (`hw version`). If the PM5 
 `pkgs/phos5gui-tcp-transport.patch`, to reach a PM5 BWM over Wi-Fi (tested on a PM5 with BWM from macOS, 2026-12-12):
 
 - accepts `tcp:<host>:<port>` as a port, next to the USB serial ports, for the `proxmark3` client and for the GUI's own NG queries;
-- adds `tcp:` ports to the ones device detection tries, first in line, from `PHOSPHOR_TCP_PORTS` and from the file `$XDG_CONFIG_HOME/phos5gui/tcp-ports` (else `~/.config/phos5gui/tcp-ports`). Both take commas or whitespace as separators, the file also allows `#` comments, and both are merged. The file is for starts from Finder or Spotlight, which have no wrapper and no environment. macOS uses `~/.config` too, not `~/Library/Application Support`, so one path works everywhere and no extra crate is needed. As the XDG spec requires, an empty or relative `XDG_CONFIG_HOME` counts as unset; a relative `HOME` means no file is read, so the working directory never decides where it is looked up. The GUI has no field to type a port: its connect step only offers what detection found, so one of these two sources is required. Example:
+- adds `tcp:` ports to the ones device detection tries, after the USB ports (a PM5 that answers on USB is used in preference, it is faster and needs no name lookup), from `PHOSPHOR_TCP_PORTS` and from the file `$XDG_CONFIG_HOME/phos5gui/tcp-ports` (else `~/.config/phos5gui/tcp-ports`). Both take commas or whitespace as separators, the file also allows `#` comments, and both are merged. The file is for starts from Finder or Spotlight, which have no wrapper and no environment. macOS uses `~/.config` too, not `~/Library/Application Support`, so one path works everywhere and no extra crate is needed. As the XDG spec requires, an empty or relative `XDG_CONFIG_HOME` counts as unset; a relative `HOME` means no file is read, so the working directory never decides where it is looked up. The GUI has no field to type a port: its connect step only offers what detection found, so one of these two sources is required. Example:
 
   ```sh
   mkdir -p ~/.config/phos5gui
@@ -99,18 +99,30 @@ The GUI expects a PM5 with `CAPABILITIES_VERSION` 13 (`hw version`). If the PM5 
 - timeouts are three times longer on `tcp:` links;
 - firmware, bootrom and FPGA flashing is refused unless the PM5 is connected over USB.
 
-Port 18888 is the default of `hw bwm wifi --port`: the client sends it to the BWM as the TCP listen port (`client/src/cmdbwm.c:304` and `:344-345`, proxmark3 `8a2ea65`, the revision pinned through nix-proxmark5), and the docs name it as the listen default (`doc/md/PM5_Start_Here/PM5-BWM-USAGE.md:344`, `:361`). A PM5 with BWM answered on 18888 in a test on 2026-12-12. If the BWM was set up with another `--port`, use that one in `tcp-ports`.
+Port 18888 is the default of `pm5 bwm wifi on --port` (`hw bwm wifi --port` in clients before the rename): the client sends it to the BWM as the TCP listen port. In `client/src/cmdbwm.c` of proxmark3 `df01f8a`, the revision nix-proxmark5 v0.2.0 pins, the option reads "TCP / UDP server listen port (default 18888)". The docs name the same default (`doc/md/PM5_Start_Here/PM5-BWM-USAGE.md`). A PM5 with BWM answered on 18888 in a test on 2026-12-12. If the BWM was set up with another `--port`, use that one in `tcp-ports`.
 
-`pkgs/phos5gui-card-blink.patch`, a short LED blink when a scan finds a card (on top of the tcp-transport patch):
+`pkgs/phos5gui-ble.patch`, to reach a PM5 BWM over Bluetooth LE without a bridge (not yet tested on hardware). It applies on top of the tcp-transport patch, adds no crates and so leaves `cargoHash` alone. It needs the `proxmark3` client of nix-proxmark5 v0.2.0, which opens `ble:` ports itself (CoreBluetooth on macOS, BlueZ on Linux); this flake takes that input from the tag `v0.2.0`.
+- accepts `ble:<name|UUID>` as a port, for example `ble:Proxmark5` (the BWM's default name) or the peripheral UUID that `proxmark3 --list` prints on macOS. Names and UUIDs may use letters, digits, `.`, `_` and `-`, up to 64 characters. The port is handed to the spawned client as `-p ble:...`, for single commands and for the persistent session;
+- lists `ble:` ports in the same two places as `tcp:` ones, `PHOSPHOR_TCP_PORTS` and the `tcp-ports` file (the names stay for compatibility). Detection does not scan for BLE devices by itself: a scan takes seconds, blocks the single BLE link and triggers the system's Bluetooth prompt. A configured `tcp:` port is tried after the USB ports, a `ble:` one after that:
+  ```sh
+  echo 'ble:Proxmark5' >> ~/.config/phos5gui/tcp-ports
+  ```
+- the GUI's own NG queries (the PM5 panels, capability probe) do not open `ble:` themselves, the GUI has no BLE stack. They go through the client, which sends the frame with its Lua `core.SendCommandNG` and prints the reply. With the persistent PM5 session running on a `ble:` port, a query is run in that session as `script run phos5gui-ng.lua ...`, so there is no second client and no reconnect. Without a session, each query is relayed through a one-shot `proxmark3 -p ble:... -l phos5gui-ng.lua`, which scans and connects anew. The script is written to the dumps directory (`PHOSPHOR_DUMPS_DIR`) on first use, and a `ble:` session starts the client in that directory so it finds the script;
+- the BWM takes one BLE client at a time, so everything on BLE is strictly serialized: all `ble:` ports share one lock (a name and a UUID can be the same device), one NG query runs at a time in the whole app, and a query waits for a command the session is running. A one-shot client (a spawned command or a relayed query without a session) refuses to start while the persistent session holds the link;
+- timeouts are three times longer on `ble:` links, with 20 s on top for the client's scan and connect;
+- firmware, bootrom and FPGA flashing is refused over BLE, like over `tcp:`;
+- adds `src-tauri/Info.plist` with `NSBluetoothAlwaysUsageDescription`, which Tauri merges into the macOS bundle. macOS ties a child process's Bluetooth access to the app that started it, so the app's bundle needs the key for the spawned client; an app without it is ended by the system at the first Bluetooth use.
+Not verified: BLE on hardware, the relay script against a real client (the Lua binding is used as documented in the client source), `script run` with the relay script inside a real session, and the Info.plist in a macOS bundle.
+
+`pkgs/phos5gui-card-blink.patch`, a short LED blink when a scan finds a card (on top of the usb-first patch):
 
 - when a scan finds a card, the PM5's RGB LED shows green for about 150 ms (`CMD_PM5_RGB_SET`, `[0, 255, 0]`), then `[0, 0, 0]`, which hands the LED back to the firmware;
 - only the scan wizard blinks (the place where the GUI decides "card found"); reads from the other tabs do not;
-- on by default, because the point is feedback without looking at the screen, and it only ever touches a PM5, over USB or `tcp:` (the BWM answers the same frames over Wi-Fi). It sends nothing to other devices and nothing while a `proxmark3` client uses the port: neither while the port lock is taken nor while the interactive session's client has the port open. A failed blink is only logged and never changes the scan result;
-- off with a file `$XDG_CONFIG_HOME/phos5gui/card-blink` (else `~/.config/phos5gui/card-blink`, on macOS too) whose first word is `off` (`0`, `false`, `no` and `disabled` work too; `#` starts a comment):
-
+- off by default (opt-in), because it touches the PM5 without being asked. It only ever touches a PM5, over USB or `tcp:` (the BWM answers the same frames over Wi-Fi), sends nothing to other devices and nothing while a `proxmark3` client uses the port: neither while the port lock is taken nor while the interactive session's client has the port open. A failed blink is only logged and never changes the scan result;
+- on with a file `$XDG_CONFIG_HOME/phos5gui/card-blink` (else `~/.config/phos5gui/card-blink`, on macOS too) whose first word is `on` (`1`, `true`, `yes` and `enabled` work too; `#` starts a comment). Without the file, with an empty file or with any other word it stays off; delete the file or write `off` to switch it off again:
   ```sh
   mkdir -p ~/.config/phos5gui
-  echo off > ~/.config/phos5gui/card-blink
+  echo on > ~/.config/phos5gui/card-blink
   ```
 
 `tauri.conf.json` is changed at build time: no Windows sidecar and DLLs, only the chosen firmware and the capabilities manifest as resources. The FPGA image comes from the client's own resources.

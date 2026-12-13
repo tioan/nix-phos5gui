@@ -1,0 +1,1736 @@
+diff --git a/src-tauri/Info.plist b/src-tauri/Info.plist
+new file mode 100644
+index 0000000..b66f20f
+--- /dev/null
++++ b/src-tauri/Info.plist
+@@ -0,0 +1,8 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<plist version="1.0">
++<dict>
++	<key>NSBluetoothAlwaysUsageDescription</key>
++	<string>Phosphor talks to your Proxmark5 over Bluetooth LE, through the proxmark3 client.</string>
++</dict>
++</plist>
+diff --git a/src-tauri/src/pm3/connection.rs b/src-tauri/src/pm3/connection.rs
+index 3b63d0b..1f3e7d5 100644
+--- a/src-tauri/src/pm3/connection.rs
++++ b/src-tauri/src/pm3/connection.rs
+@@ -1,6 +1,6 @@
+ use std::path::PathBuf;
+ use std::process::Stdio;
+-use std::sync::{LazyLock, Mutex};
++use std::sync::{Arc, LazyLock, Mutex};
+ use std::time::Duration;
+ 
+ use regex::Regex;
+@@ -85,6 +85,9 @@ async fn acquire_port_lock(
+     port: &str,
+     wait: Duration,
+ ) -> Result<tokio::sync::OwnedMutexGuard<()>, AppError> {
++    // A persistent session that holds the BLE link leaves no room for a second
++    // client: the BWM serves one at a time.
++    transport::require_ble_link_free(port)?;
+     let lock = port_serial_lock(port);
+     match timeout(wait, lock.lock_owned()).await {
+         Ok(guard) => Ok(guard),
+@@ -160,7 +163,8 @@ fn pm3_scope_names() -> Vec<&'static str> {
+ }
+ 
+ /// Validates that a port string is a USB serial port (COM*, /dev/ttyACM*,
+-/// /dev/ttyUSB*, /dev/tty.usbmodem*, /dev/cu.usbmodem*) or a `tcp:<host>:<port>` endpoint.
++/// /dev/ttyUSB*, /dev/tty.usbmodem*, /dev/cu.usbmodem*), a `tcp:<host>:<port>`
++/// endpoint or a `ble:<name|UUID>` device.
+ /// The patterns live in `probe::transport`, shared with the direct NG queries.
+ fn port_is_valid(port: &str) -> bool {
+     transport::is_valid_port(port)
+@@ -989,7 +993,7 @@ fn validate_interactive_command(cmd: &str) -> Result<(), AppError> {
+ /// Resolve the bundled `proxmark3` binary for interactive sessions, mirroring the
+ /// lookup used by the one-shot path. Falls back to `None` so the caller can rely
+ /// on PATH.
+-fn resolve_pm3_binary() -> Option<PathBuf> {
++pub(crate) fn resolve_pm3_binary() -> Option<PathBuf> {
+     let exe_name = if cfg!(target_os = "windows") {
+         "proxmark3.exe"
+     } else {
+@@ -1064,6 +1068,16 @@ pub async fn start_persistent_session(port: &str) -> Result<Pm5Session, AppError
+     let program = resolve_pm3_binary().unwrap_or_else(|| PathBuf::from(exe_name));
+ 
+     let mut cmd = tokio::process::Command::new(&program);
++    if transport::is_ble_port(port) {
++        // The GUI's own NG queries run through this session as
++        // `script run phos5gui-ng.lua ...`. The client finds a script by bare
++        // file name in its working directory, so that is the dumps directory
++        // holding the script, like for the one-shot clients.
++        let dir = crate::probe::client_ng::ensure_script().map_err(|e| {
++            AppError::CommandFailed(format!("Cannot write the NG relay script: {e}"))
++        })?;
++        cmd.current_dir(dir);
++    }
+     cmd.arg(port)
+         .stdin(Stdio::piped())
+         .stdout(Stdio::piped())
+@@ -1149,18 +1163,79 @@ pub async fn send_interactive_command(
+ /// spawning (so it cannot race a direct serial query or another spawn), and
+ /// `send` serialises commands through the inner async mutex.
+ pub struct ManagedPm5Session {
+-    session: tokio::sync::Mutex<Option<Pm5Session>>,
++    session: Arc<tokio::sync::Mutex<Option<Pm5Session>>>,
++}
++
++/// Longest an NG query waits for the session: a command that is running
++/// (`PM3_COMMAND_TIMEOUT`) plus its own, with some room.
++const SESSION_RELAY_TIMEOUT: Duration = Duration::from_secs(90);
++
++/// Lets the GUI's own NG queries run through the persistent session, see
++/// `probe::client_ng`. Queries come from blocking threads, the session lives
++/// on the async runtime: the line is run there and the answer handed back.
++struct SessionRelay {
++    runtime: tokio::runtime::Handle,
++    session: Arc<tokio::sync::Mutex<Option<Pm5Session>>>,
++}
++
++impl crate::probe::client_ng::SessionSender for SessionRelay {
++    fn send(&self, line: &str) -> Result<String, AppError> {
++        let (tx, rx) = std::sync::mpsc::channel();
++        let session = self.session.clone();
++        let line = line.to_string();
++        self.runtime.spawn(async move {
++            let _ = tx.send(send_to_session(&session, &line).await);
++        });
++        rx.recv_timeout(SESSION_RELAY_TIMEOUT).map_err(|_| {
++            AppError::Timeout("The PM5 session did not answer the NG query in time".into())
++        })?
++    }
++}
++
++/// Give the BLE link back: no session holds it any more, so one-shot clients
++/// may connect and NG queries no longer go through a session.
++fn release_ble_link() {
++    transport::set_ble_session_active(false);
++    crate::probe::client_ng::set_session_sender(None);
++}
++
++/// Run one line in the session. A client that died takes its BLE link with
++/// it: the session is forgotten then, or the dead one would keep every other
++/// client out.
++async fn send_to_session(
++    session: &tokio::sync::Mutex<Option<Pm5Session>>,
++    cmd: &str,
++) -> Result<String, AppError> {
++    let mut guard = session.lock().await;
++    let active = guard.as_mut().ok_or_else(|| {
++        AppError::CommandFailed("No active PM5 session. Start one first.".into())
++    })?;
++    let result = send_interactive_command(active, cmd).await;
++    if result.is_err() && matches!(active.child.try_wait(), Ok(Some(_))) {
++        guard.take();
++        release_ble_link();
++    }
++    result
+ }
+ 
+ impl ManagedPm5Session {
+     pub fn new() -> Self {
+         Self {
+-            session: tokio::sync::Mutex::new(None),
++            session: Arc::new(tokio::sync::Mutex::new(None)),
+         }
+     }
+ 
+     /// Start (or replace) the interactive session for `port`.
+     pub async fn start(&self, port: &str) -> Result<(), AppError> {
++        if transport::is_ble_port(port) {
++            // The BWM takes one BLE client at a time: the old session has to
++            // let go of the link before the new client can connect, so it
++            // cannot be replaced after the spawn like on USB.
++            if let Some(old) = self.session.lock().await.take() {
++                old.stop().await;
++            }
++            release_ble_link();
++        }
+         let _port_guard = acquire_port_lock(port, PM3_COMMAND_TIMEOUT).await?;
+         let session = start_persistent_session(port).await?;
+         let mut guard = self.session.lock().await;
+@@ -1168,16 +1243,24 @@ impl ManagedPm5Session {
+             old.stop().await;
+         }
+         *guard = Some(session);
++        if transport::is_ble_port(port) {
++            // From here on the session owns the BLE link: one-shot clients
++            // are refused and the GUI's NG queries go through the session,
++            // until `stop`.
++            transport::set_ble_session_active(true);
++            crate::probe::client_ng::set_session_sender(Some(Arc::new(SessionRelay {
++                runtime: tokio::runtime::Handle::current(),
++                session: self.session.clone(),
++            })));
++        } else {
++            release_ble_link();
++        }
+         Ok(())
+     }
+ 
+     /// Send a command to the active session.
+     pub async fn send(&self, cmd: &str) -> Result<String, AppError> {
+-        let mut guard = self.session.lock().await;
+-        let session = guard.as_mut().ok_or_else(|| {
+-            AppError::CommandFailed("No active PM5 session. Start one first.".into())
+-        })?;
+-        send_interactive_command(session, cmd).await
++        send_to_session(&self.session, cmd).await
+     }
+ 
+     /// Terminate the active session, if any.
+@@ -1185,6 +1268,7 @@ impl ManagedPm5Session {
+         if let Some(session) = self.session.lock().await.take() {
+             session.stop().await;
+         }
++        release_ble_link();
+     }
+ }
+ 
+@@ -1777,12 +1861,13 @@ fn build_port_candidates() -> Vec<String> {
+         scored = build_fallback_candidates();
+     }
+ 
+-    // Network devices cannot be enumerated. Ports named in PHOSPHOR_TCP_PORTS are
+-    // tried first, since the user asked for them explicitly.
++    // Network and BLE devices cannot be enumerated. Ports named in
++    // PHOSPHOR_TCP_PORTS are tried, `tcp:` ones first (the user asked for them
++    // explicitly), `ble:` ones after the USB ports.
+     scored.extend(
+         transport::configured_tcp_ports()
+             .into_iter()
+-            .map(|port| (TCP_CANDIDATE_SCORE, port)),
++            .map(|port| (wireless_candidate_score(&port), port)),
+     );
+ 
+     // Sort by score descending (highest score first)
+@@ -1793,6 +1878,18 @@ fn build_port_candidates() -> Vec<String> {
+ 
+ /// Score of a `tcp:` candidate: above every serial heuristic (max 10+50+30+30).
+ const TCP_CANDIDATE_SCORE: u32 = 200;
++/// Score of a `ble:` candidate: below every serial port (they start at 10).
++/// A BLE probe means a scan and a connect, seconds long, and nothing else can
++/// use the link meanwhile, so it only comes after the cheap USB candidates.
++const BLE_CANDIDATE_SCORE: u32 = 5;
++/// Detection order of a configured wireless port.
++fn wireless_candidate_score(port: &str) -> u32 {
++    if transport::is_ble_port(port) {
++        BLE_CANDIDATE_SCORE
++    } else {
++        TCP_CANDIDATE_SCORE
++    }
++}
+ 
+ /// Score a port based on heuristics: prefer ACM over USB on Linux,
+ /// lower-numbered COM ports on Windows, and known PM3 suffixes on macOS.
+@@ -2177,6 +2274,54 @@ mod tests {
+         is_safe_pm3_command_chain, is_t55xx_memory_cmd, pm3_error_line, rejected_command,
+         validate_interactive_command,
+     };
++    use super::{acquire_port_lock, port_is_valid, wireless_candidate_score};
++    use crate::probe::transport;
++    use std::time::Duration;
++
++    #[test]
++    fn port_check_takes_ble_names_and_uuids_only_in_the_known_spelling() {
++        assert!(port_is_valid("ble:Proxmark5"));
++        assert!(port_is_valid("ble:6B1E7C2A-9D3F-4A7B-8C21-5E0F4D7A1B33"));
++        assert!(port_is_valid("COM3"));
++        for bad in ["ble:", "BLE:Proxmark5", "ble:-Proxmark5", "ble:Prox mark", "ble:a;ls", "ble:a\nb"] {
++            assert!(!port_is_valid(bad), "{bad:?}");
++        }
++    }
++
++    #[test]
++    fn ble_candidates_rank_below_usb_and_tcp_above_it() {
++        // The lowest serial score is 10 (base); tcp is above every serial score.
++        assert!(wireless_candidate_score("ble:Proxmark5") < 10);
++        assert!(wireless_candidate_score("tcp:pm5.local:18888") > 10 + 50 + 30 + 30);
++    }
++
++    #[tokio::test]
++    async fn a_ble_session_keeps_other_clients_off_the_link_but_not_usb() {
++        let _serial = transport::BLE_STATE_TEST_GUARD
++            .lock()
++            .unwrap_or_else(|e| e.into_inner());
++        transport::set_ble_session_active(true);
++        let ble = acquire_port_lock("ble:Proxmark5", Duration::from_millis(50)).await;
++        let usb = acquire_port_lock("/dev/ttyACM0", Duration::from_millis(50)).await;
++        transport::set_ble_session_active(false);
++        assert!(ble.expect_err("ble must be refused").to_string().contains("one BLE client at a time"));
++        assert!(usb.is_ok());
++        assert!(acquire_port_lock("ble:Proxmark5", Duration::from_millis(50)).await.is_ok());
++    }
++
++    #[tokio::test]
++    async fn spawns_on_the_ble_link_wait_for_each_other() {
++        let _serial = transport::BLE_STATE_TEST_GUARD
++            .lock()
++            .unwrap_or_else(|e| e.into_inner());
++        // A name and a UUID can be the same device, so they share one lock.
++        let first = acquire_port_lock("ble:Proxmark5", Duration::from_millis(50))
++            .await
++            .expect("first client");
++        let second = acquire_port_lock("ble:6B1E7C2A-9D3F-4A7B-8C21-5E0F4D7A1B33", Duration::from_millis(50)).await;
++        assert!(second.is_err(), "second BLE client must wait or fail");
++        drop(first);
++    }
+ 
+     #[test]
+     fn interactive_command_rejects_embedded_newlines() {
+diff --git a/src-tauri/src/probe/client_ng.rs b/src-tauri/src/probe/client_ng.rs
+new file mode 100644
+index 0000000..6bc5ed3
+--- /dev/null
++++ b/src-tauri/src/probe/client_ng.rs
+@@ -0,0 +1,840 @@
++//! Direct NG queries on a `ble:` port, relayed through a `proxmark3` client.
++//!
++//! The GUI has no BLE stack: the client already speaks BLE (CoreBluetooth on
++//! macOS, BlueZ on Linux) and the BWM takes one BLE client at a time. So the
++//! PM5 panels' own NG frames do not open the link themselves. Each frame is
++//! handed to the client, which sends it over its link and prints the reply,
++//! and the reply is turned back into a normal NG response frame. The callers
++//! in `ng_protocol` keep writing and reading frames like on any other
++//! transport and never learn the difference.
++//!
++//! The relay is a small Lua script (`-l` for a one-shot client, `script run`
++//! in a session). The client's Lua
++//! binding sends a command with `core.SendCommandNG` and returns the reply
++//! with `core.WaitForResponseTimeout`; there is no other client command that
++//! carries an arbitrary NG frame and gives the binary reply back.
++//!
++//! The relay prefers the persistent client session. While a session holds the
++//! BLE link (the BWM serves one client), the frame goes through it as
++//! `script run phos5gui-ng.lua ...`, so the PM5 panels keep working next to
++//! the session and nothing reconnects. Only with no session a one-shot client
++//! process is started for the frame.
++//!
++//! Everything is serialized: callers hold the per-port lock (all `ble:` ports
++//! share one, see `transport::lock_key`), this module adds a process-wide lock
++//! around every exchange, the session runs one command at a time, and a
++//! one-shot client is refused while a session holds the link (see
++//! `transport::require_ble_link_free`).
++use std::collections::VecDeque;
++use std::io::{self, Read, Write};
++use std::process::{Command, Stdio};
++use std::sync::{Arc, Mutex};
++use std::time::{Duration, Instant};
++
++use crate::error::AppError;
++use crate::probe::ng_protocol::{build_ng_response, parse_ng_request};
++use crate::probe::transport;
++
++/// File name of the relay script, written into the dumps directory.
++const SCRIPT_NAME: &str = "phos5gui-ng.lua";
++
++/// Line prefix of a reply, followed by `<cmd> <status> <reason> <hex|->`.
++const REPLY_MARKER: &str = "PM5NG ";
++
++/// Line prefix of a failure, followed by a message.
++const ERROR_MARKER: &str = "PM5NG-ERR ";
++
++/// Relay script. `args` is set by the client to `<cmd> <hex|-> <wait_ms>`.
++///
++/// The reply of `core.WaitForResponseTimeout` is the client's response struct
++/// copied field by field: cmd (u16), length (u16), magic (u32), status (i8),
++/// reason (i8), crc (u16), then the data. Only the fixed 12-byte head and
++/// `length` bytes of data are read, so the size of the data buffer behind it
++/// does not matter.
++const SCRIPT: &str = r#"-- Relays one NG frame for Phos5GUI over the client's own link.
++local cmd, hex, wait = args:match('^(%d+) (%S+) (%d+)$')
++if not cmd then
++  print('PM5NG-ERR bad arguments')
++  return
++end
++if hex == '-' then hex = '' end
++local sent, send_err = core.SendCommandNG(tonumber(cmd), hex)
++if not sent then
++  print('PM5NG-ERR ' .. tostring(send_err))
++  return
++end
++local resp, wait_err = core.WaitForResponseTimeout(tonumber(cmd), tonumber(wait))
++if not resp then
++  print('PM5NG-ERR ' .. tostring(wait_err))
++  return
++end
++local function u16(i) return resp:byte(i) + resp:byte(i + 1) * 256 end
++local function s8(i)
++  local b = resp:byte(i)
++  if b > 127 then b = b - 256 end
++  return b
++end
++local length = u16(3)
++local data = '-'
++if length > 0 then
++  data = (resp:sub(13, 12 + length):gsub('.', function(c) return string.format('%02x', c:byte()) end))
++end
++print(string.format('PM5NG %d %d %d %s', u16(1), s8(9), s8(10), data))
++"#;
++
++/// Time for the client to scan, connect and run its own start-up probe before
++/// the frame is even sent. Added to the caller's reply timeout.
++const CONNECT_ALLOWANCE: Duration = Duration::from_secs(20);
++
++/// One frame to relay.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Request {
++    pub cmd: u16,
++    pub payload: Vec<u8>,
++    /// How long the client waits for the device's reply.
++    pub wait: Duration,
++}
++
++/// The decoded reply the relay script prints.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Reply {
++    pub cmd: u16,
++    pub status: i8,
++    pub reason: i8,
++    pub data: Vec<u8>,
++}
++
++/// The persistent client session, as far as the relay needs it: run one line
++/// and return the output up to the next prompt. It blocks the calling thread
++/// until the session has answered, so it must not be called from an async task.
++pub trait SessionSender: Send + Sync {
++    fn send(&self, line: &str) -> Result<String, AppError>;
++}
++
++/// The session that currently holds the BLE link, if any. Set when a BLE
++/// session starts, cleared when it stops or its client dies.
++static SESSION: Mutex<Option<Arc<dyn SessionSender>>> = Mutex::new(None);
++
++/// Register (or clear) the session the relay sends through.
++pub fn set_session_sender(sender: Option<Arc<dyn SessionSender>>) {
++    *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = sender;
++}
++
++pub(crate) fn session_sender() -> Option<Arc<dyn SessionSender>> {
++    SESSION.lock().unwrap_or_else(|e| e.into_inner()).clone()
++}
++
++/// The client command that runs the relay script for one request inside a
++/// session. Same arguments as `client_args` passes after `--`.
++pub fn session_command(request: &Request) -> String {
++    format!(
++        "script run {SCRIPT_NAME} {} {} {}",
++        request.cmd,
++        payload_arg(&request.payload),
++        request.wait.as_millis()
++    )
++}
++
++fn payload_arg(payload: &[u8]) -> String {
++    if payload.is_empty() {
++        "-".to_string()
++    } else {
++        encode_hex(payload)
++    }
++}
++
++/// Runs the client for one request and returns what it printed.
++pub trait ClientRunner: Send {
++    fn run(&mut self, port: &str, request: &Request, deadline: Duration)
++        -> Result<String, AppError>;
++}
++
++/// Arguments of the client process: the port, flush after every print, the
++/// relay script and its parameters. The port is validated by the caller; the
++/// other values are numbers and hex.
++pub fn client_args(port: &str, request: &Request) -> Vec<String> {
++    let payload = payload_arg(&request.payload);
++    vec![
++        "-p".into(),
++        port.into(),
++        "-f".into(),
++        "-l".into(),
++        SCRIPT_NAME.into(),
++        "--".into(),
++        request.cmd.to_string(),
++        payload,
++        request.wait.as_millis().to_string(),
++    ]
++}
++
++fn encode_hex(bytes: &[u8]) -> String {
++    bytes.iter().map(|b| format!("{b:02x}")).collect()
++}
++
++fn decode_hex(text: &str) -> Option<Vec<u8>> {
++    if text.len() % 2 != 0 || !text.is_ascii() {
++        return None;
++    }
++    (0..text.len())
++        .step_by(2)
++        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
++        .collect()
++}
++
++/// Find the relay script's answer in the client's output. The client prints
++/// a banner and its own status lines around it, so only a line that starts
++/// with one of the markers counts.
++pub fn parse_reply(output: &str) -> Result<Reply, AppError> {
++    for line in output.lines() {
++        let line = line.trim_end();
++        if let Some(message) = line.strip_prefix(ERROR_MARKER) {
++            return Err(AppError::CommandFailed(format!(
++                "The proxmark3 client could not relay the NG frame: {message}"
++            )));
++        }
++        let Some(fields) = line.strip_prefix(REPLY_MARKER) else {
++            continue;
++        };
++        let parts: Vec<&str> = fields.split(' ').collect();
++        let &[cmd, status, reason, data] = parts.as_slice() else {
++            return Err(malformed(line));
++        };
++        let data = if data == "-" {
++            Some(Vec::new())
++        } else {
++            decode_hex(data)
++        };
++        return match (cmd.parse(), status.parse(), reason.parse(), data) {
++            (Ok(cmd), Ok(status), Ok(reason), Some(data)) => Ok(Reply {
++                cmd,
++                status,
++                reason,
++                data,
++            }),
++            _ => Err(malformed(line)),
++        };
++    }
++    Err(AppError::CommandFailed(
++        "The proxmark3 client gave no NG reply. Is the Proxmark5 in range, switched on and free of other BLE clients?"
++            .into(),
++    ))
++}
++
++fn malformed(line: &str) -> AppError {
++    AppError::CommandFailed(format!("Malformed NG reply from the client: {line}"))
++}
++
++/// Runs the real `proxmark3`.
++struct ProcessRunner;
++
++/// Write the relay script into the dumps directory (the client's working
++/// directory for every spawn, session included) unless it is already there,
++/// and return that directory. The client's `script run` splits its argument at
++/// whitespace, so the script is passed by bare file name and found through the
++/// working directory.
++pub(crate) fn ensure_script() -> io::Result<std::path::PathBuf> {
++    let dir = crate::pm3::connection::get_dumps_dir();
++    std::fs::create_dir_all(&dir)?;
++    let path = dir.join(SCRIPT_NAME);
++    if std::fs::read_to_string(&path).ok().as_deref() != Some(SCRIPT) {
++        std::fs::write(&path, SCRIPT)?;
++    }
++    Ok(dir)
++}
++
++impl ClientRunner for ProcessRunner {
++    fn run(
++        &mut self,
++        port: &str,
++        request: &Request,
++        deadline: Duration,
++    ) -> Result<String, AppError> {
++        let dir = ensure_script().map_err(|e| {
++            AppError::CommandFailed(format!("Cannot write the NG relay script: {e}"))
++        })?;
++        let program = crate::pm3::connection::resolve_pm3_binary()
++            .unwrap_or_else(|| std::path::PathBuf::from("proxmark3"));
++        let mut child = Command::new(&program)
++            .args(client_args(port, request))
++            .current_dir(dir)
++            .stdin(Stdio::null())
++            .stdout(Stdio::piped())
++            .stderr(Stdio::null())
++            .spawn()
++            .map_err(|e| {
++                AppError::CommandFailed(format!("Failed to spawn {}: {e}", program.display()))
++            })?;
++        let mut stdout = child
++            .stdout
++            .take()
++            .ok_or_else(|| AppError::CommandFailed("Client stdout unavailable".into()))?;
++        // Read on a thread so a full pipe never blocks the client while the
++        // deadline is watched here.
++        let reader = std::thread::spawn(move || {
++            let mut text = String::new();
++            let mut bytes = Vec::new();
++            let _ = stdout.read_to_end(&mut bytes);
++            text.push_str(&String::from_utf8_lossy(&bytes));
++            text
++        });
++        let started = Instant::now();
++        loop {
++            match child.try_wait() {
++                Ok(Some(_)) => break,
++                Ok(None) if started.elapsed() >= deadline => {
++                    let _ = child.kill();
++                    let _ = child.wait();
++                    let _ = reader.join();
++                    return Err(AppError::Timeout(format!(
++                        "The proxmark3 client did not answer on {port} within {} s",
++                        deadline.as_secs()
++                    )));
++                }
++                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
++                Err(e) => {
++                    return Err(AppError::CommandFailed(format!(
++                        "Waiting for the proxmark3 client failed: {e}"
++                    )))
++                }
++            }
++        }
++        Ok(reader.join().unwrap_or_default())
++    }
++}
++
++/// Only one relayed exchange (one client process) at a time in the whole app,
++/// whatever the callers do: the BWM serves a single BLE client.
++static EXCHANGE_LOCK: Mutex<()> = Mutex::new(());
++
++/// A stream of NG frames that relays every written request frame through the
++/// client and serves its reply to the next reads.
++pub struct ClientNgStream {
++    port: String,
++    wait: Duration,
++    runner: Box<dyn ClientRunner>,
++    pending: Vec<u8>,
++    reply: VecDeque<u8>,
++}
++
++impl ClientNgStream {
++    /// `wait` is how long the client waits for the device's reply.
++    pub fn open(port: &str, wait: Duration) -> Result<Self, AppError> {
++        Self::with_runner(port, wait, Box::new(ProcessRunner))
++    }
++
++    pub fn with_runner(
++        port: &str,
++        wait: Duration,
++        runner: Box<dyn ClientRunner>,
++    ) -> Result<Self, AppError> {
++        if !transport::is_ble_port(port) {
++            return Err(AppError::CommandFailed(format!("Not a BLE port: {port}")));
++        }
++        Ok(Self {
++            port: port.to_string(),
++            wait,
++            runner,
++            pending: Vec::new(),
++            reply: VecDeque::new(),
++        })
++    }
++
++    fn exchange(&mut self, cmd: u16, payload: Vec<u8>) -> Result<(), AppError> {
++        let request = Request {
++            cmd,
++            payload,
++            wait: self.wait,
++        };
++        let _one_exchange = EXCHANGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
++        let output = match session_sender() {
++            // The session already holds the link: use it, a second client
++            // could not connect.
++            Some(session) => session.send(&session_command(&request))?,
++            None => {
++                transport::require_ble_link_free(&self.port)?;
++                self.runner
++                    .run(&self.port, &request, CONNECT_ALLOWANCE + self.wait)?
++            }
++        };
++        let reply = parse_reply(&output)?;
++        if reply.cmd != cmd {
++            return Err(AppError::CommandFailed(format!(
++                "The client answered command 0x{:04X} to 0x{cmd:04X}",
++                reply.cmd
++            )));
++        }
++        self.reply
++            .extend(build_ng_response(reply.cmd, reply.status, reply.reason, &reply.data));
++        Ok(())
++    }
++}
++
++impl Write for ClientNgStream {
++    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
++        self.pending.extend_from_slice(buf);
++        // A reply nobody read belongs to an earlier request.
++        self.reply.clear();
++        while let Some((cmd, payload, used)) =
++            parse_ng_request(&self.pending).map_err(io::Error::other)?
++        {
++            self.pending.drain(..used);
++            self.exchange(cmd, payload).map_err(io::Error::other)?;
++        }
++        Ok(buf.len())
++    }
++
++    fn flush(&mut self) -> io::Result<()> {
++        Ok(())
++    }
++}
++
++impl Read for ClientNgStream {
++    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
++        if self.reply.is_empty() {
++            return Err(io::Error::new(
++                io::ErrorKind::TimedOut,
++                "no reply from the client for this request",
++            ));
++        }
++        let n = out.len().min(self.reply.len());
++        for slot in out.iter_mut().take(n) {
++            *slot = self.reply.pop_front().unwrap_or_default();
++        }
++        Ok(n)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::probe::ng_protocol::{build_ng_frame, read_ng_response};
++    use std::sync::atomic::{AtomicUsize, Ordering};
++    use std::sync::Arc;
++
++    /// Answers every request with the given reply line and records what it saw.
++    struct FakeClient {
++        seen: Arc<Mutex<Vec<(String, Request)>>>,
++        in_flight: Arc<AtomicUsize>,
++        max_in_flight: Arc<AtomicUsize>,
++        answer: fn(&Request) -> String,
++    }
++
++    impl ClientRunner for FakeClient {
++        fn run(
++            &mut self,
++            port: &str,
++            request: &Request,
++            _deadline: Duration,
++        ) -> Result<String, AppError> {
++            let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
++            self.max_in_flight.fetch_max(now, Ordering::SeqCst);
++            std::thread::sleep(Duration::from_millis(20));
++            self.seen
++                .lock()
++                .expect("seen")
++                .push((port.to_string(), request.clone()));
++            self.in_flight.fetch_sub(1, Ordering::SeqCst);
++            Ok((self.answer)(request))
++        }
++    }
++
++    struct Probe {
++        seen: Arc<Mutex<Vec<(String, Request)>>>,
++        max_in_flight: Arc<AtomicUsize>,
++        in_flight: Arc<AtomicUsize>,
++    }
++
++    impl Probe {
++        fn new() -> Self {
++            Self {
++                seen: Arc::new(Mutex::new(Vec::new())),
++                max_in_flight: Arc::new(AtomicUsize::new(0)),
++                in_flight: Arc::new(AtomicUsize::new(0)),
++            }
++        }
++
++        fn client(&self, answer: fn(&Request) -> String) -> Box<dyn ClientRunner> {
++            Box::new(FakeClient {
++                seen: self.seen.clone(),
++                in_flight: self.in_flight.clone(),
++                max_in_flight: self.max_in_flight.clone(),
++                answer,
++            })
++        }
++    }
++
++    fn echo(request: &Request) -> String {
++        format!(
++            "[=] banner\nPM5NG {} 0 0 {}\n",
++            request.cmd,
++            if request.payload.is_empty() {
++                "-".to_string()
++            } else {
++                encode_hex(&request.payload)
++            }
++        )
++    }
++
++    const PORT: &str = "ble:Proxmark5";
++
++    /// Tests that relay frames read the process-wide "session holds the link"
++    /// flag, and one test sets it, so they must not run side by side.
++    fn serial() -> std::sync::MutexGuard<'static, ()> {
++        transport::BLE_STATE_TEST_GUARD
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++    }
++
++    #[test]
++    fn a_written_frame_is_relayed_and_the_reply_decodes_like_a_wire_frame() {
++        let _serial = serial();
++        let probe = Probe::new();
++        let mut stream = ClientNgStream::with_runner(
++            PORT,
++            Duration::from_secs(6),
++            probe.client(echo),
++        )
++        .expect("stream");
++        stream
++            .write_all(&build_ng_frame(0x0109, &[1, 2, 3]))
++            .expect("write");
++        let resp = read_ng_response(&mut stream).expect("reply");
++        assert_eq!((resp.cmd, resp.status, resp.data), (0x0109, 0, vec![1, 2, 3]));
++        let seen = probe.seen.lock().expect("seen");
++        assert_eq!(seen.len(), 1);
++        assert_eq!(seen[0].0, PORT);
++        assert_eq!(seen[0].1.cmd, 0x0109);
++        assert_eq!(seen[0].1.payload, vec![1, 2, 3]);
++    }
++
++    #[test]
++    fn a_frame_written_in_pieces_is_relayed_once_when_complete() {
++        let _serial = serial();
++        let probe = Probe::new();
++        let mut stream =
++            ClientNgStream::with_runner(PORT, Duration::from_secs(1), probe.client(echo))
++                .expect("stream");
++        let frame = build_ng_frame(0x0185, &[]);
++        stream.write_all(&frame[..5]).expect("first part");
++        assert!(probe.seen.lock().expect("seen").is_empty());
++        stream.write_all(&frame[5..]).expect("rest");
++        assert_eq!(probe.seen.lock().expect("seen").len(), 1);
++        assert!(read_ng_response(&mut stream).is_ok());
++    }
++
++    #[test]
++    fn frames_in_one_write_are_relayed_one_after_the_other() {
++        let _serial = serial();
++        let probe = Probe::new();
++        let mut stream =
++            ClientNgStream::with_runner(PORT, Duration::from_secs(1), probe.client(echo))
++                .expect("stream");
++        let mut both = build_ng_frame(0x0109, &[9]);
++        both.extend(build_ng_frame(0x0112, &[]));
++        stream.write_all(&both).expect("write");
++        let order: Vec<u16> = probe
++            .seen
++            .lock()
++            .expect("seen")
++            .iter()
++            .map(|(_, r)| r.cmd)
++            .collect();
++        assert_eq!(order, vec![0x0109, 0x0112]);
++        assert_eq!(probe.max_in_flight.load(Ordering::SeqCst), 1);
++    }
++
++    #[test]
++    fn two_streams_never_run_a_client_at_the_same_time() {
++        let _serial = serial();
++        // The in-flight counter is shared: if the relay did not serialize,
++        // two threads would be inside `run` together and the maximum would be 2.
++        let probe = Probe::new();
++        let threads: Vec<_> = ["ble:Proxmark5", "ble:6B1E7C2A-0000-4000-8000-000000000001"]
++            .into_iter()
++            .map(|port| {
++                let mut stream = ClientNgStream::with_runner(
++                    port,
++                    Duration::from_secs(1),
++                    probe.client(echo),
++                )
++                .expect("stream");
++                std::thread::spawn(move || {
++                    for _ in 0..3 {
++                        stream
++                            .write_all(&build_ng_frame(0x0185, &[]))
++                            .expect("write");
++                        read_ng_response(&mut stream).expect("reply");
++                    }
++                })
++            })
++            .collect();
++        for t in threads {
++            t.join().expect("thread");
++        }
++        assert_eq!(probe.seen.lock().expect("seen").len(), 6);
++        assert_eq!(probe.max_in_flight.load(Ordering::SeqCst), 1);
++    }
++
++    /// Records what was sent through the session and answers like the client.
++    struct FakeSession {
++        sent: Mutex<Vec<String>>,
++        answer: fn(&str) -> Result<String, AppError>,
++    }
++
++    impl SessionSender for FakeSession {
++        fn send(&self, line: &str) -> Result<String, AppError> {
++            self.sent.lock().expect("sent").push(line.to_string());
++            (self.answer)(line)
++        }
++    }
++
++    fn fake_session(answer: fn(&str) -> Result<String, AppError>) -> Arc<FakeSession> {
++        Arc::new(FakeSession {
++            sent: Mutex::new(Vec::new()),
++            answer,
++        })
++    }
++
++    #[test]
++    fn with_a_session_the_frame_goes_through_it_and_no_client_is_started() {
++        let _serial = serial();
++        let session = fake_session(|line| {
++            assert_eq!(line, "script run phos5gui-ng.lua 265 010203 6000");
++            Ok("[+] executing lua\nPM5NG 265 0 0 010203\n".into())
++        });
++        set_session_sender(Some(session.clone()));
++        transport::set_ble_session_active(true);
++        let probe = Probe::new();
++        let mut stream =
++            ClientNgStream::with_runner(PORT, Duration::from_secs(6), probe.client(echo))
++                .expect("stream");
++        let written = stream.write_all(&build_ng_frame(0x0109, &[1, 2, 3]));
++        let resp = written.and_then(|_| {
++            read_ng_response(&mut stream).map_err(io::Error::other)
++        });
++        set_session_sender(None);
++        transport::set_ble_session_active(false);
++        let resp = resp.expect("reply through the session");
++        assert_eq!((resp.cmd, resp.data), (0x0109, vec![1, 2, 3]));
++        assert_eq!(session.sent.lock().expect("sent").len(), 1);
++        assert!(
++            probe.seen.lock().expect("seen").is_empty(),
++            "a second client must not be started next to the session"
++        );
++    }
++
++    #[test]
++    fn a_failing_session_reports_the_error_instead_of_starting_a_client() {
++        let _serial = serial();
++        set_session_sender(Some(fake_session(|_| {
++            Err(AppError::CommandFailed("session closed".into()))
++        })));
++        transport::set_ble_session_active(true);
++        let probe = Probe::new();
++        let mut stream =
++            ClientNgStream::with_runner(PORT, Duration::from_secs(1), probe.client(echo))
++                .expect("stream");
++        let written = stream.write_all(&build_ng_frame(0x0185, &[]));
++        set_session_sender(None);
++        transport::set_ble_session_active(false);
++        assert!(written.expect_err("fails").to_string().contains("session closed"));
++        assert!(probe.seen.lock().expect("seen").is_empty());
++    }
++
++    #[test]
++    fn session_and_one_shot_exchanges_never_overlap() {
++        let _serial = serial();
++        // Two streams, one through a slow session: the process-wide lock must
++        // keep the session from seeing two lines at once.
++        struct Slow(AtomicUsize, AtomicUsize);
++        impl SessionSender for Slow {
++            fn send(&self, _line: &str) -> Result<String, AppError> {
++                let now = self.0.fetch_add(1, Ordering::SeqCst) + 1;
++                self.1.fetch_max(now, Ordering::SeqCst);
++                std::thread::sleep(Duration::from_millis(20));
++                self.0.fetch_sub(1, Ordering::SeqCst);
++                Ok("PM5NG 389 0 0 -\n".into())
++            }
++        }
++        let slow = Arc::new(Slow(AtomicUsize::new(0), AtomicUsize::new(0)));
++        set_session_sender(Some(slow.clone()));
++        transport::set_ble_session_active(true);
++        let threads: Vec<_> = (0..2)
++            .map(|_| {
++                let probe = Probe::new();
++                let mut stream = ClientNgStream::with_runner(
++                    PORT,
++                    Duration::from_secs(1),
++                    probe.client(echo),
++                )
++                .expect("stream");
++                std::thread::spawn(move || {
++                    for _ in 0..3 {
++                        stream
++                            .write_all(&build_ng_frame(389, &[]))
++                            .expect("write");
++                    }
++                })
++            })
++            .collect();
++        for t in threads {
++            t.join().expect("thread");
++        }
++        set_session_sender(None);
++        transport::set_ble_session_active(false);
++        assert_eq!(slow.1.load(Ordering::SeqCst), 1);
++    }
++
++    #[test]
++    fn a_session_without_a_sender_still_refuses_a_second_client() {
++        let _serial = serial();
++        // The flag says a session holds the link but nothing can carry the
++        // frame: starting a client would fight the session for the link.
++        set_session_sender(None);
++        transport::set_ble_session_active(true);
++        let probe = Probe::new();
++        let mut stream =
++            ClientNgStream::with_runner(PORT, Duration::from_secs(1), probe.client(echo))
++                .expect("stream");
++        let written = stream.write_all(&build_ng_frame(0x0185, &[]));
++        transport::set_ble_session_active(false);
++        assert!(written
++            .expect_err("must be refused")
++            .to_string()
++            .contains("one BLE client at a time"));
++        assert!(probe.seen.lock().expect("seen").is_empty());
++    }
++
++    #[test]
++    fn session_command_carries_script_command_payload_and_wait() {
++        let line = session_command(&Request {
++            cmd: 0x0184,
++            payload: vec![0x0a, 0xff],
++            wait: Duration::from_millis(15000),
++        });
++        assert_eq!(line, "script run phos5gui-ng.lua 388 0aff 15000");
++        let empty = session_command(&Request {
++            cmd: 1,
++            payload: vec![],
++            wait: Duration::from_millis(5),
++        });
++        assert_eq!(empty, "script run phos5gui-ng.lua 1 - 5");
++    }
++
++    #[test]
++    fn only_ble_ports_are_accepted() {
++        let probe = Probe::new();
++        for port in ["COM3", "/dev/ttyACM0", "tcp:pm5.local:18888", "ble:"] {
++            assert!(
++                ClientNgStream::with_runner(port, Duration::from_secs(1), probe.client(echo))
++                    .is_err(),
++                "{port}"
++            );
++        }
++    }
++
++    #[test]
++    fn a_reply_to_another_command_is_rejected() {
++        let _serial = serial();
++        let probe = Probe::new();
++        let mut stream = ClientNgStream::with_runner(
++            PORT,
++            Duration::from_secs(1),
++            probe.client(|_| "PM5NG 1 0 0 -\n".into()),
++        )
++        .expect("stream");
++        let err = stream
++            .write_all(&build_ng_frame(0x0185, &[]))
++            .expect_err("mismatch");
++        assert!(err.to_string().contains("answered command"));
++    }
++
++    #[test]
++    fn reading_without_a_request_does_not_block() {
++        let probe = Probe::new();
++        let mut stream =
++            ClientNgStream::with_runner(PORT, Duration::from_secs(1), probe.client(echo))
++                .expect("stream");
++        let mut byte = [0u8; 1];
++        let err = stream.read(&mut byte).expect_err("nothing to read");
++        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
++    }
++
++    #[test]
++    fn client_arguments_pass_port_script_and_hex() {
++        let args = client_args(
++            "ble:Proxmark5",
++            &Request {
++                cmd: 0x0184,
++                payload: vec![0x0a, 0xff],
++                wait: Duration::from_millis(15000),
++            },
++        );
++        assert_eq!(
++            args,
++            [
++                "-p",
++                "ble:Proxmark5",
++                "-f",
++                "-l",
++                "phos5gui-ng.lua",
++                "--",
++                "388",
++                "0aff",
++                "15000"
++            ]
++        );
++        let empty = client_args(
++            "ble:Proxmark5",
++            &Request {
++                cmd: 1,
++                payload: vec![],
++                wait: Duration::from_millis(1),
++            },
++        );
++        assert_eq!(empty[7], "-");
++    }
++
++    #[test]
++    fn reply_parsing_ignores_client_chatter_and_decodes_fields() {
++        let out = "[+] executing lua phos5gui-ng.lua\n[+] args '388 - 5000'\nPM5NG 388 -1 3 00ff10\r\n";
++        assert_eq!(
++            parse_reply(out).expect("reply"),
++            Reply {
++                cmd: 388,
++                status: -1,
++                reason: 3,
++                data: vec![0, 255, 16]
++            }
++        );
++        assert_eq!(parse_reply("PM5NG 1 0 0 -").expect("empty").data, Vec::<u8>::new());
++    }
++
++    #[test]
++    fn reply_parsing_reports_failures() {
++        let err = parse_reply("PM5NG-ERR No response from the device").expect_err("script error");
++        assert!(err.to_string().contains("No response from the device"));
++        assert!(parse_reply("[!] could not connect\n")
++            .expect_err("no marker")
++            .to_string()
++            .contains("no NG reply"));
++        for bad in [
++            "PM5NG 1 0 0",
++            "PM5NG x 0 0 -",
++            "PM5NG 1 0 0 abc",
++            "PM5NG 1 0 0 zz",
++            "PM5NG 70000 0 0 -",
++            "PM5NG 1 300 0 -",
++        ] {
++            assert!(parse_reply(bad).is_err(), "{bad}");
++        }
++    }
++
++    #[test]
++    fn script_prints_the_markers_the_parser_expects() {
++        assert!(SCRIPT.contains(&format!("'{}", REPLY_MARKER.trim_end())));
++        assert!(SCRIPT.contains(&format!("'{}", ERROR_MARKER.trim_end())));
++        assert!(SCRIPT.contains("core.SendCommandNG"));
++        assert!(SCRIPT.contains("core.WaitForResponseTimeout"));
++    }
++}
+diff --git a/src-tauri/src/probe/mod.rs b/src-tauri/src/probe/mod.rs
+index d6cdf27..b33cc29 100644
+--- a/src-tauri/src/probe/mod.rs
++++ b/src-tauri/src/probe/mod.rs
+@@ -1,3 +1,4 @@
+ pub mod capabilities;
++pub mod client_ng;
+ pub mod ng_protocol;
+ pub mod transport;
+diff --git a/src-tauri/src/probe/ng_protocol.rs b/src-tauri/src/probe/ng_protocol.rs
+index 16a221d..d5b914d 100644
+--- a/src-tauri/src/probe/ng_protocol.rs
++++ b/src-tauri/src/probe/ng_protocol.rs
+@@ -188,6 +188,55 @@ pub fn build_ng_frame(cmd: u16, payload: &[u8]) -> Vec<u8> {
+     frame
+ }
+ 
++/// Build a response NG frame, as a device would send it.
++///
++/// Used where the GUI gets a reply as decoded fields (relayed through the
++/// client for `ble:` ports) and hands it to the same `read_ng_response` as a
++/// reply read from a wire, so there is one decoder for every transport.
++pub(crate) fn build_ng_response(cmd: u16, status: i8, reason: i8, data: &[u8]) -> Vec<u8> {
++    let len_ng = (data.len() as u16 & 0x7FFF) | NG_FLAG;
++    let mut frame = Vec::with_capacity(RESPONSE_PREAMBLE_LEN + data.len() + POSTAMBLE_LEN);
++    frame.extend_from_slice(&RESPONSE_MAGIC.to_le_bytes());
++    frame.extend_from_slice(&len_ng.to_le_bytes());
++    frame.push(status as u8);
++    frame.push(reason as u8);
++    frame.extend_from_slice(&cmd.to_le_bytes());
++    frame.extend_from_slice(data);
++    let crc = crc16(&frame);
++    // High byte first, like the firmware's responses (see build_ng_frame).
++    frame.extend_from_slice(&crc.to_be_bytes());
++    frame
++}
++
++/// Take one request NG frame off the front of `buf`.
++///
++/// Returns `Ok(None)` while the frame is incomplete, and on success the
++/// command, the payload and the number of bytes the frame used.
++pub(crate) fn parse_ng_request(buf: &[u8]) -> Result<Option<(u16, Vec<u8>, usize)>, AppError> {
++    if buf.len() < COMMAND_PREAMBLE_LEN {
++        return Ok(None);
++    }
++    let magic = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
++    if magic != REQUEST_MAGIC {
++        return Err(AppError::CommandFailed(format!(
++            "Invalid NG request magic: 0x{magic:08X}, expected 0x{REQUEST_MAGIC:08X}"
++        )));
++    }
++    let length = (u16::from_le_bytes([buf[4], buf[5]]) & 0x7FFF) as usize;
++    let cmd = u16::from_le_bytes([buf[6], buf[7]]);
++    let total = COMMAND_PREAMBLE_LEN + length + POSTAMBLE_LEN;
++    if buf.len() < total {
++        return Ok(None);
++    }
++    let body_end = COMMAND_PREAMBLE_LEN + length;
++    // High byte first, as build_ng_frame writes it.
++    let crc = u16::from_be_bytes([buf[body_end], buf[body_end + 1]]);
++    if crc != crc16(&buf[..body_end]) {
++        return Err(AppError::CommandFailed("NG request CRC mismatch".into()));
++    }
++    Ok(Some((cmd, buf[COMMAND_PREAMBLE_LEN..body_end].to_vec(), total)))
++}
++
+ /// Read and validate a response NG frame from `port`.
+ pub fn read_ng_response<R: Read + ?Sized>(port: &mut R) -> Result<NgResponse, AppError> {
+     // Preamble.
+@@ -517,6 +566,156 @@ mod tests {
+         frame
+     }
+ 
++    #[test]
++    fn built_responses_read_back_and_requests_parse_back() {
++        let wire = build_ng_response(CMD_CEP_STATUS, -3, 7, &[9, 8, 7]);
++        assert_eq!(wire, {
++            let mut expected = response_frame(CMD_CEP_STATUS, -3, &[9, 8, 7]);
++            expected[7] = 7;
++            let crc = crc16(&expected[..expected.len() - 2]);
++            let n = expected.len();
++            expected[n - 2..].copy_from_slice(&crc.to_be_bytes());
++            expected
++        });
++        let resp = read_ng_response(&mut std::io::Cursor::new(wire)).expect("valid frame");
++        assert_eq!((resp.status, resp.reason, resp.data), (-3, 7, vec![9, 8, 7]));
++
++        let request = build_ng_frame(CMD_PM5_RGB_SET_COLOR, &[1, 2, 3]);
++        assert_eq!(
++            parse_ng_request(&request).expect("valid"),
++            Some((CMD_PM5_RGB_SET_COLOR, vec![1, 2, 3], request.len()))
++        );
++    }
++
++    #[test]
++    fn request_parsing_waits_for_the_whole_frame_and_rejects_damage() {
++        let request = build_ng_frame(CMD_PING, &[1, 2, 3, 4]);
++        for cut in 0..request.len() {
++            assert_eq!(parse_ng_request(&request[..cut]).expect("partial"), None, "{cut}");
++        }
++        let mut two = request.clone();
++        two.extend_from_slice(&build_ng_frame(CMD_CAPABILITIES, &[]));
++        let (cmd, _, used) = parse_ng_request(&two).expect("valid").expect("frame");
++        assert_eq!((cmd, used), (CMD_PING, request.len()));
++
++        let mut bad_magic = request.clone();
++        bad_magic[0] ^= 0xFF;
++        assert!(parse_ng_request(&bad_magic).is_err());
++        let mut bad_crc = request.clone();
++        let last = bad_crc.len() - 1;
++        bad_crc[last] ^= 0x55;
++        assert!(parse_ng_request(&bad_crc).is_err());
++    }
++
++    #[test]
++    fn ble_ports_share_one_serial_lock() {
++        let a = port_serial_lock("ble:Proxmark5");
++        let b = port_serial_lock("ble:6B1E7C2A-9D3F-4A7B-8C21-5E0F4D7A1B33");
++        let usb = port_serial_lock("COM3");
++        assert!(Arc::ptr_eq(&a, &b));
++        assert!(!Arc::ptr_eq(&a, &usb));
++    }
++
++    /// End to end through a stand-in `proxmark3` (a shell script next to the
++    /// test binary, where the GUI looks first): the query on a `ble:` port
++    /// must spawn it with `-p ble:...`, the relay script and the frame as
++    /// hex, and decode the reply it prints. No Bluetooth involved.
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn ng_query_on_a_ble_port_goes_through_the_client() {
++        use std::os::unix::fs::PermissionsExt;
++        let _serial = transport::BLE_STATE_TEST_GUARD
++            .lock()
++            .unwrap_or_else(|e| e.into_inner());
++        let work = std::env::temp_dir().join(format!("phos5gui-ble-test-{}", std::process::id()));
++        std::fs::create_dir_all(&work).expect("work dir");
++        let record = work.join("args.txt");
++        let exe_dir = std::env::current_exe()
++            .expect("exe")
++            .parent()
++            .expect("dir")
++            .to_path_buf();
++        let fake = exe_dir.join("proxmark3");
++        assert!(!fake.exists(), "a real client sits next to the test binary");
++        std::fs::write(
++            &fake,
++            format!(
++                "#!/bin/sh\necho \"$@\" > '{}'\necho '[=] banner'\necho 'PM5NG 389 0 0 0708'\n",
++                record.display()
++            ),
++        )
++        .expect("fake client");
++        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
++        std::env::set_var("PHOSPHOR_DUMPS_DIR", &work);
++        let result = query_cep_status_raw("ble:Proxmark5", 115200).await;
++        std::env::remove_var("PHOSPHOR_DUMPS_DIR");
++        let _ = std::fs::remove_file(&fake);
++        let seen = std::fs::read_to_string(&record).unwrap_or_default();
++        let script = std::fs::read_to_string(work.join("phos5gui-ng.lua")).unwrap_or_default();
++        let _ = std::fs::remove_dir_all(&work);
++        assert_eq!(result.expect("query"), vec![7, 8]);
++        assert_eq!(seen.trim(), "-p ble:Proxmark5 -f -l phos5gui-ng.lua -- 389 - 6000");
++        assert!(script.contains("core.SendCommandNG"));
++    }
++
++    /// With a persistent BLE session running, the same query must go through
++    /// that session as a `script run` line: one client process in total, and
++    /// no second client next to it. Stand-in client as above; it prints the
++    /// prompt, records every spawn and every line it is given, and answers a
++    /// `script run` line like the relay script would.
++    #[cfg(unix)]
++    #[tokio::test(flavor = "multi_thread")]
++    async fn ng_query_goes_through_the_running_ble_session() {
++        use crate::pm3::connection::ManagedPm5Session;
++        use std::os::unix::fs::PermissionsExt;
++        let _serial = transport::BLE_STATE_TEST_GUARD
++            .lock()
++            .unwrap_or_else(|e| e.into_inner());
++        let work = std::env::temp_dir().join(format!("phos5gui-ble-session-{}", std::process::id()));
++        std::fs::create_dir_all(&work).expect("work dir");
++        let spawns = work.join("spawns.txt");
++        let lines = work.join("lines.txt");
++        let exe_dir = std::env::current_exe()
++            .expect("exe")
++            .parent()
++            .expect("dir")
++            .to_path_buf();
++        let fake = exe_dir.join("proxmark3");
++        assert!(!fake.exists(), "a real client sits next to the test binary");
++        std::fs::write(
++            &fake,
++            format!(
++                "#!/bin/sh\necho \"$@\" >> '{spawns}'\nprintf 'pm3 --> '\nwhile read line; do\n  echo \"$line\" >> '{lines}'\n  case \"$line\" in\n    'script run phos5gui-ng.lua '*) echo '[+] executing'; echo 'PM5NG 389 0 0 0708';;\n  esac\n  printf 'pm3 --> '\ndone\n",
++                spawns = spawns.display(),
++                lines = lines.display()
++            ),
++        )
++        .expect("fake client");
++        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
++        std::env::set_var("PHOSPHOR_DUMPS_DIR", &work);
++
++        let session = ManagedPm5Session::new();
++        let started = session.start("ble:Proxmark5").await;
++        let during = if started.is_ok() {
++            Some(query_cep_status_raw("ble:Proxmark5", 115200).await)
++        } else {
++            None
++        };
++        session.stop().await;
++        let registered_after_stop = crate::probe::client_ng::session_sender().is_some();
++        std::env::remove_var("PHOSPHOR_DUMPS_DIR");
++        let _ = std::fs::remove_file(&fake);
++        let spawned = std::fs::read_to_string(&spawns).unwrap_or_default();
++        let sent = std::fs::read_to_string(&lines).unwrap_or_default();
++        let _ = std::fs::remove_dir_all(&work);
++
++        started.expect("session start");
++        assert_eq!(during.expect("started").expect("query"), vec![7, 8]);
++        assert_eq!(spawned.lines().count(), 1, "one client only: {spawned}");
++        assert_eq!(sent.trim(), "script run phos5gui-ng.lua 389 - 6000");
++        assert!(!registered_after_stop, "stop must clear the session relay");
++    }
++
+     #[test]
+     fn read_ng_response_parses_a_frame_from_any_reader() {
+         let wire = response_frame(CMD_CEP_STATUS, 0, &[1, 2, 3]);
+diff --git a/src-tauri/src/probe/transport.rs b/src-tauri/src/probe/transport.rs
+index 9c4c0db..e839b2c 100644
+--- a/src-tauri/src/probe/transport.rs
++++ b/src-tauri/src/probe/transport.rs
+@@ -1,21 +1,28 @@
+-//! Transport selection for direct NG access: USB serial or `tcp:<host>:<port>`.
++//! Transport selection for direct NG access: USB serial, `tcp:<host>:<port>`
++//! or `ble:<name|UUID>`.
+ //!
+ //! The PM5 BWM serves the same NG protocol over Wi-Fi (TCP, default port 18888)
+ //! that it speaks over USB-CDC, and the `proxmark3` client takes
+ //! `-p tcp:<host>:<port>` for it. This module is the single place that decides
+ //! what a port string means, so the client spawns in `pm3::connection` and the
+ //! direct NG queries in `probe::ng_protocol` cannot disagree about it.
++//!
++//! `ble:` ports are opened by the `proxmark3` client only (CoreBluetooth on
++//! macOS, BlueZ on Linux). The GUI has no BLE stack of its own, so a direct NG
++//! query on such a port is relayed through a client process, see `client_ng`.
+ 
+ use std::io::{Read, Write};
+ use std::collections::HashMap;
+ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+ use std::path::PathBuf;
++use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{LazyLock, Mutex};
+ use std::time::{Duration, Instant};
+ 
+ use regex::Regex;
+ 
+ use crate::error::AppError;
++use crate::probe::client_ng;
+ 
+ /// USB serial port names the GUI accepts: COM1-COM256+ (Windows),
+ /// /dev/ttyACM0-99 and /dev/ttyUSB0-99 (Linux), /dev/tty.usbmodem* and
+@@ -31,14 +38,29 @@ static SERIAL_PORT_RE: LazyLock<Regex> = LazyLock::new(|| {
+ /// Prefix of a network port, the same spelling the `proxmark3` client uses.
+ const TCP_PREFIX: &str = "tcp:";
+ 
++/// Prefix of a BLE port, the same spelling the `proxmark3` client uses
++/// (`-p ble:Proxmark5`, or the peripheral UUID on macOS).
++const BLE_PREFIX: &str = "ble:";
++
++/// Longest BLE name or UUID accepted. A UUID is 36 characters; BLE names
++/// (advertising data) are at most 29 bytes.
++const BLE_TARGET_MAX_LEN: usize = 64;
++
++/// Lock key shared by every `ble:` port. The BWM takes one BLE client at a
++/// time, and a name and a UUID can refer to the same device, so the GUI treats
++/// the whole BLE side as a single link instead of trying to tell them apart.
++const BLE_LOCK_KEY: &str = "ble:";
++
+ /// Network links (Wi-Fi, a BLE bridge) are slower and jittery compared to USB,
+ /// and a BWM that wakes from sleep needs a moment to answer. Every timeout
+ /// that was tuned for USB is multiplied by this on a `tcp:` port.
+ const NETWORK_TIMEOUT_FACTOR: u32 = 3;
+ 
+-/// Environment variable listing `tcp:` ports to try during device detection,
+-/// separated by commas or whitespace. Network devices cannot be enumerated
+-/// like serial ports, so detection needs to be told where to look.
++/// Environment variable listing `tcp:` and `ble:` ports to try during device
++/// detection, separated by commas or whitespace. Network and BLE devices
++/// cannot be enumerated like serial ports, and scanning for BLE on every
++/// detection would trigger the system's Bluetooth prompt and slow the scan
++/// down, so detection needs to be told where to look.
+ pub const TCP_PORTS_ENV: &str = "PHOSPHOR_TCP_PORTS";
+ 
+ /// Config file with the same list, relative to the config directory. An app
+@@ -64,6 +86,8 @@ pub enum PortKind {
+     Serial,
+     /// A network endpoint reached through `tcp:<host>:<port>`.
+     Tcp { host: String, port: u16 },
++    /// A BLE device reached through `ble:<name|UUID>`, by the client only.
++    Ble { target: String },
+ }
+ 
+ /// Parse `tcp:<host>:<port>` into host and port.
+@@ -88,6 +112,24 @@ pub fn parse_tcp_port(port: &str) -> Option<(String, u16)> {
+     Some((host.to_string(), number))
+ }
+ 
++/// Parse `ble:<name|UUID>` into the device name or UUID.
++///
++/// The target ends up in the argv of a spawned `proxmark3` and in the `-p`
++/// option, so it is limited to letters, digits, `.`, `_` and `-` (this covers
++/// the default name `Proxmark5` and UUIDs). A leading `-` would be read as an
++/// option by the client and is refused, like a leading `.` or `_`.
++pub fn parse_ble_port(port: &str) -> Option<String> {
++    let target = port.strip_prefix(BLE_PREFIX)?;
++    if target.is_empty() || target.len() > BLE_TARGET_MAX_LEN {
++        return None;
++    }
++    let first_ok = target.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
++    let all_ok = target
++        .chars()
++        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
++    (first_ok && all_ok).then(|| target.to_string())
++}
++
+ fn is_valid_host(host: &str) -> bool {
+     if host.is_empty() || host.len() > 253 {
+         return false;
+@@ -109,7 +151,10 @@ pub fn classify_port(port: &str) -> Option<PortKind> {
+     if SERIAL_PORT_RE.is_match(port) {
+         return Some(PortKind::Serial);
+     }
+-    parse_tcp_port(port).map(|(host, port)| PortKind::Tcp { host, port })
++    if let Some((host, port)) = parse_tcp_port(port) {
++        return Some(PortKind::Tcp { host, port });
++    }
++    parse_ble_port(port).map(|target| PortKind::Ble { target })
+ }
+ 
+ /// Whether `port` may be passed to the client and to direct NG queries.
+@@ -131,13 +176,23 @@ pub fn needs_name_resolution(port: &str) -> bool {
+     }
+ }
+ 
++/// Whether `port` is a BLE device.
++pub fn is_ble_port(port: &str) -> bool {
++    matches!(classify_port(port), Some(PortKind::Ble { .. }))
++}
++
++/// Whether `port` is any wireless link (Wi-Fi or BLE), as opposed to USB.
++pub fn is_wireless_port(port: &str) -> bool {
++    is_network_port(port) || is_ble_port(port)
++}
++
+ /// Refuse operations that must only run over USB.
+ ///
+ /// A flash that loses its link halfway leaves the device without a working
+ /// bootloader path, and a wireless link can drop at any time. Bootrom,
+ /// fullimage and FPGA writes therefore stay on USB.
+ pub fn require_usb_for_flashing(port: &str, what: &str) -> Result<(), AppError> {
+-    if is_network_port(port) {
++    if is_wireless_port(port) {
+         return Err(AppError::CommandFailed(format!(
+             "{what} is only allowed over USB, not over {port}. Connect the Proxmark5 with a USB cable."
+         )));
+@@ -147,7 +202,11 @@ pub fn require_usb_for_flashing(port: &str, what: &str) -> Result<(), AppError>
+ 
+ /// Key of the per-port lock. Host names are case-insensitive, so `tcp:PM5.local:18888`
+ /// and `tcp:pm5.local:18888` must share one lock: the BWM serves one client at a time.
++/// Every `ble:` port maps to the same key, see `BLE_LOCK_KEY`.
+ pub fn lock_key(port: &str) -> String {
++    if is_ble_port(port) {
++        return BLE_LOCK_KEY.to_string();
++    }
+     match parse_tcp_port(port) {
+         Some((host, number)) => format!("{TCP_PREFIX}{}:{number}", host.to_ascii_lowercase()),
+         None => port.to_string(),
+@@ -156,23 +215,29 @@ pub fn lock_key(port: &str) -> String {
+ 
+ /// Scale a USB-tuned timeout for the link behind `port`.
+ pub fn scale_timeout(port: &str, base: Duration) -> Duration {
+-    if is_network_port(port) {
++    if is_wireless_port(port) {
+         base * NETWORK_TIMEOUT_FACTOR
+     } else {
+         base
+     }
+ }
+ 
+-/// Extract the valid `tcp:` ports from a separator-delimited list.
+-/// Invalid entries are dropped, and duplicates (by lock key) kept once.
+-pub fn parse_tcp_port_list(list: &str) -> Vec<String> {
++/// Extract the valid `tcp:` and `ble:` ports from a separator-delimited list.
++/// Invalid entries are dropped, and duplicates kept once. `ble:` entries are
++/// compared as written (a name and a UUID cannot be told apart here), `tcp:`
++/// entries by lock key.
++pub fn parse_wireless_port_list(list: &str) -> Vec<String> {
+     let mut seen = Vec::new();
+     let mut out = Vec::new();
+     for entry in list.split(|c: char| c == ',' || c.is_whitespace()) {
+-        if entry.is_empty() || parse_tcp_port(entry).is_none() {
++        if entry.is_empty() || !(parse_tcp_port(entry).is_some() || is_ble_port(entry)) {
+             continue;
+         }
+-        let key = lock_key(entry);
++        let key = if is_ble_port(entry) {
++            entry.to_ascii_lowercase()
++        } else {
++            lock_key(entry)
++        };
+         if !seen.contains(&key) {
+             seen.push(key);
+             out.push(entry.to_string());
+@@ -217,11 +282,11 @@ pub fn merge_tcp_port_sources(env: Option<&str>, file: Option<&str>) -> Vec<Stri
+     if let Some(file) = file {
+         all.push_str(&strip_comments(file));
+     }
+-    parse_tcp_port_list(&all)
++    parse_wireless_port_list(&all)
+ }
+ 
+-/// `tcp:` ports configured through `PHOSPHOR_TCP_PORTS` and the `tcp-ports`
+-/// file, for the port picker. A missing or unreadable file is not an error.
++/// `tcp:` and `ble:` ports configured through `PHOSPHOR_TCP_PORTS` and the
++/// `tcp-ports` file, for the port picker. A missing or unreadable file is not an error.
+ pub fn configured_tcp_ports() -> Vec<String> {
+     let env = std::env::var(TCP_PORTS_ENV).ok();
+     let file = tcp_ports_file_path(
+@@ -300,13 +365,42 @@ fn forget_resolution(host: &str, port: u16) {
+     }
+ }
+ 
++/// Whether a persistent client session currently holds the BLE link.
++///
++/// The BWM takes one BLE client at a time. While the interactive session is
++/// connected, a second client (a one-shot spawn or a one-shot relay) could
++/// only fail or steal the link, so it is refused instead. NG queries do not
++/// need a second client then: they go through the session.
++static BLE_SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
++
++/// Record that a persistent client session holds (or released) the BLE link.
++pub fn set_ble_session_active(active: bool) {
++    BLE_SESSION_ACTIVE.store(active, Ordering::SeqCst);
++}
++
++/// Refuse a second client process while the persistent session holds the link.
++/// Other ports are never affected.
++pub fn require_ble_link_free(port: &str) -> Result<(), AppError> {
++    if is_ble_port(port) && BLE_SESSION_ACTIVE.load(Ordering::SeqCst) {
++        return Err(AppError::CommandFailed(
++            "The PM5 session is using the BLE link, and the BWM takes one BLE client at a time. Stop the session first.".into(),
++        ));
++    }
++    Ok(())
++}
++
++/// Serializes tests that read or set `BLE_SESSION_ACTIVE`.
++#[cfg(test)]
++pub(crate) static BLE_STATE_TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
++
+ /// A byte stream carrying NG frames, independent of what is behind it.
+ pub trait NgStream: Read + Write + Send {}
+ 
+ impl<T: Read + Write + Send + ?Sized> NgStream for T {}
+ 
+ /// Open the link behind `port`. `timeout` is the USB timeout; it is scaled for
+-/// network links. `baudrate` only applies to serial ports.
++/// network links. `baudrate` only applies to serial ports. A `ble:` port gets a
++/// stream that relays each frame through a `proxmark3` client process.
+ ///
+ /// The caller holds the per-port lock (`ng_protocol::port_serial_lock`), as
+ /// before: this function only opens the link.
+@@ -335,6 +429,14 @@ pub fn open_stream(
+             stream.set_nodelay(true).map_err(|e| fail(&e))?;
+             Ok(Box::new(stream))
+         }
++        Some(PortKind::Ble { .. }) => {
++            // No session check here: with a session running, the relay goes
++            // through it, see `client_ng`.
++            Ok(Box::new(client_ng::ClientNgStream::open(
++                port,
++                timeout * NETWORK_TIMEOUT_FACTOR,
++            )?))
++        }
+         _ => {
+             let serial = serialport::new(port, baudrate)
+                 .timeout(timeout)
+@@ -426,6 +528,108 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn accepts_ble_names_and_uuids() {
++        assert_eq!(
++            classify_port("ble:Proxmark5"),
++            Some(PortKind::Ble {
++                target: "Proxmark5".into()
++            })
++        );
++        assert_eq!(
++            parse_ble_port("ble:6B1E7C2A-9D3F-4A7B-8C21-5E0F4D7A1B33"),
++            Some("6B1E7C2A-9D3F-4A7B-8C21-5E0F4D7A1B33".into())
++        );
++        assert!(is_ble_port("ble:pm5_bwm.1"));
++        assert!(!is_ble_port("tcp:pm5.local:18888"));
++        assert!(!is_ble_port("COM3"));
++    }
++
++    #[test]
++    fn rejects_malformed_ble_ports() {
++        let too_long = format!("ble:{}", "a".repeat(BLE_TARGET_MAX_LEN + 1));
++        for p in [
++            "ble:",
++            "BLE:Proxmark5",
++            "ble:-Proxmark5",
++            ".ble:Proxmark5",
++            "ble:.hidden",
++            "ble:_x",
++            "ble:Prox mark5",
++            "ble:Proxmark5;ls",
++            "ble:Proxmark5 -f",
++            "ble:Proxmark5\n",
++            "ble:Prox$mark",
++            "ble:Prox/mark",
++            "ble:Proxmärk",
++            too_long.as_str(),
++        ] {
++            assert!(!is_valid_port(p), "{p:?} must be rejected");
++        }
++        let longest = format!("ble:{}", "a".repeat(BLE_TARGET_MAX_LEN));
++        assert!(is_valid_port(&longest));
++    }
++
++    #[test]
++    fn flashing_is_refused_over_ble() {
++        for port in ["ble:Proxmark5", "ble:6B1E7C2A-9D3F-4A7B-8C21-5E0F4D7A1B33"] {
++            let err = require_usb_for_flashing(port, "Firmware flashing")
++                .expect_err("ble must be refused");
++            assert!(err.to_string().contains("only allowed over USB"), "{port}");
++        }
++    }
++
++    #[test]
++    fn ble_links_get_longer_timeouts() {
++        let base = Duration::from_millis(2000);
++        assert_eq!(scale_timeout("ble:Proxmark5", base), base * 3);
++    }
++
++    #[test]
++    fn every_ble_port_shares_one_lock() {
++        // The BWM takes one BLE client at a time, and a name and a UUID can be
++        // the same device: they must queue behind each other.
++        assert_eq!(
++            lock_key("ble:Proxmark5"),
++            lock_key("ble:6B1E7C2A-9D3F-4A7B-8C21-5E0F4D7A1B33")
++        );
++        assert_ne!(lock_key("ble:Proxmark5"), lock_key("COM3"));
++        assert_ne!(lock_key("ble:Proxmark5"), lock_key("tcp:pm5.local:18888"));
++    }
++
++    #[test]
++    fn ble_ports_are_not_network_ports() {
++        // `is_network_port` gates the TCP reachability check; a BLE port has
++        // no socket to probe and must pass that gate untouched.
++        assert!(!is_network_port("ble:Proxmark5"));
++        assert!(is_wireless_port("ble:Proxmark5"));
++        assert!(is_wireless_port("tcp:pm5.local:18888"));
++        assert!(!is_wireless_port("/dev/ttyACM0"));
++        assert!(is_reachable("ble:Proxmark5", Duration::from_millis(1)));
++    }
++
++    #[test]
++    fn wireless_port_list_keeps_tcp_and_ble_once_each() {
++        let got = parse_wireless_port_list(
++            "ble:Proxmark5, tcp:a.local:18888 BLE:nope ble:proxmark5 ble:-x tcp:A.local:18888",
++        );
++        assert_eq!(got, vec!["ble:Proxmark5", "tcp:a.local:18888"]);
++    }
++
++    #[test]
++    fn a_session_keeps_one_shot_clients_off_the_ble_link_but_not_ng_streams() {
++        let _serial = BLE_STATE_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
++        set_ble_session_active(true);
++        let refused = require_ble_link_free("ble:Proxmark5");
++        // A stream is only a handle: its queries go through the session.
++        let opened = open_stream("ble:Proxmark5", 115200, Duration::from_millis(100));
++        set_ble_session_active(false);
++        let err = refused.expect_err("one-shot client refused");
++        assert!(err.to_string().contains("one BLE client at a time"));
++        assert!(opened.is_ok());
++        assert!(require_ble_link_free("COM3").is_ok());
++    }
++
+     #[test]
+     fn flashing_is_refused_over_tcp_only() {
+         let err = require_usb_for_flashing("tcp:192.168.4.1:18888", "Firmware flashing")
+@@ -458,9 +662,9 @@ mod tests {
+ 
+     #[test]
+     fn tcp_port_list_keeps_valid_unique_entries() {
+-        let got = parse_tcp_port_list("tcp:a.local:18888, bogus tcp:A.local:18888\ntcp:10.0.0.2:1");
++        let got = parse_wireless_port_list("tcp:a.local:18888, bogus tcp:A.local:18888\ntcp:10.0.0.2:1");
+         assert_eq!(got, vec!["tcp:a.local:18888", "tcp:10.0.0.2:1"]);
+-        assert!(parse_tcp_port_list("").is_empty());
++        assert!(parse_wireless_port_list("").is_empty());
+     }
+ 
+     #[test]

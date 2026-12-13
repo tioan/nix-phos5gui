@@ -1,0 +1,87 @@
+diff --git a/src-tauri/src/pm3/connection.rs b/src-tauri/src/pm3/connection.rs
+index 2292faa..b55daf8 100644
+--- a/src-tauri/src/pm3/connection.rs
++++ b/src-tauri/src/pm3/connection.rs
+@@ -1866,15 +1866,22 @@ fn build_port_candidates() -> Vec<String> {
+     scored = enumerated_or_fallback(scored);
+ 
+     // Network and BLE devices cannot be enumerated. Ports named in
+-    // PHOSPHOR_TCP_PORTS are tried, `tcp:` ones first (the user asked for them
+-    // explicitly), `ble:` ones after the USB ports.
++    // PHOSPHOR_TCP_PORTS are only a fallback: a PM5 that answers on USB is
++    // faster and needs no mDNS lookup, so `tcp:` ones come after the USB
++    // ports and `ble:` ones last.
++    order_candidates(scored, transport::configured_tcp_ports())
++}
++
++/// Detection order: serial ports by score, then `tcp:`, then `ble:` ports.
++fn order_candidates(mut scored: Vec<(u32, String)>, wireless: Vec<String>) -> Vec<String> {
+     scored.extend(
+-        transport::configured_tcp_ports()
++        wireless
+             .into_iter()
+             .map(|port| (wireless_candidate_score(&port), port)),
+     );
+ 
+-    // Sort by score descending (highest score first)
++    // Sort by score descending (highest score first); the sort is stable, so
++    // equal scores keep their listing order.
+     scored.sort_by(|a, b| b.0.cmp(&a.0));
+ 
+     scored.into_iter().map(|(_, port)| port).collect()
+@@ -1903,9 +1910,11 @@ fn only_probeable_ports(scored: Vec<(u32, String)>) -> Vec<(u32, String)> {
+         .collect()
+ }
+ 
+-/// Score of a `tcp:` candidate: above every serial heuristic (max 10+50+30+30).
+-const TCP_CANDIDATE_SCORE: u32 = 200;
+-/// Score of a `ble:` candidate: below every serial port (they start at 10).
++/// Score of a `tcp:` candidate: below every serial port (they start at 10),
++/// above `ble:`. USB is faster and needs no name lookup, so a network port is
++/// only tried when no serial port answered.
++const TCP_CANDIDATE_SCORE: u32 = 8;
++/// Score of a `ble:` candidate: below `tcp:` and every serial port.
+ /// A BLE probe means a scan and a connect, seconds long, and nothing else can
+ /// use the link meanwhile, so it only comes after the cheap USB candidates.
+ const BLE_CANDIDATE_SCORE: u32 = 5;
+@@ -2301,7 +2310,7 @@ mod tests {
+         is_safe_pm3_command_chain, is_t55xx_memory_cmd, pm3_error_line, rejected_command,
+         validate_interactive_command,
+     };
+-    use super::{acquire_port_lock, enumerated_or_fallback, only_probeable_ports, port_is_valid, wireless_candidate_score};
++    use super::{acquire_port_lock, enumerated_or_fallback, only_probeable_ports, order_candidates, port_is_valid, wireless_candidate_score};
+     use crate::probe::transport;
+     use std::time::Duration;
+ 
+@@ -2358,9 +2367,28 @@ mod tests {
+ 
+     #[test]
+     fn ble_candidates_rank_below_usb_and_tcp_above_it() {
+-        // The lowest serial score is 10 (base); tcp is above every serial score.
+-        assert!(wireless_candidate_score("ble:Proxmark5") < 10);
+-        assert!(wireless_candidate_score("tcp:pm5.local:18888") > 10 + 50 + 30 + 30);
++        // The lowest serial score is 10 (base): usb, then tcp, then ble.
++        assert!(wireless_candidate_score("ble:Proxmark5") < wireless_candidate_score("tcp:pm5.local:18888"));
++        assert!(wireless_candidate_score("tcp:pm5.local:18888") < 10);
++    }
++
++    #[test]
++    fn usb_is_probed_before_tcp_and_ble_and_tcp_alone_still_works() {
++        let wireless = vec!["ble:Proxmark5".to_string(), "tcp:Proxmark5.local:18888".to_string()];
++        // USB and Wi-Fi both present: the USB ports first, whatever their score.
++        let both = order_candidates(
++            vec![(10, "/dev/cu.usbmodem1101".to_string()), (90, "/dev/ttyACM0".to_string())],
++            wireless.clone(),
++        );
++        assert_eq!(
++            both,
++            ["/dev/ttyACM0", "/dev/cu.usbmodem1101", "tcp:Proxmark5.local:18888", "ble:Proxmark5"]
++        );
++        // USB unplugged: the network ports remain, tcp before ble.
++        assert_eq!(
++            order_candidates(Vec::new(), wireless),
++            ["tcp:Proxmark5.local:18888", "ble:Proxmark5"]
++        );
+     }
+ 
+     #[tokio::test]

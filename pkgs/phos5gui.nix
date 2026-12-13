@@ -112,8 +112,8 @@ rustPlatform.buildRustPackage (finalAttrs: {
   # macOS's /dev/cu.usbmodem* ports (detection picks them, and every
   # command was then refused as "Invalid port"), puts the executable's
   # directory first on PATH, finds the firmware in a macOS .app's
-  # Resources, writes logs and dumps to $XDG_STATE_HOME/phos5gui when the
-  # executable's directory is read-only ($PHOSPHOR_LOG_DIR and
+  # Resources, always writes logs and dumps to $XDG_STATE_HOME/phos5gui (even
+  # when the app bundle is writable; $PHOSPHOR_LOG_DIR and
   # $PHOSPHOR_DUMPS_DIR still override), names `proxmark3`, not
   # `proxmark3.exe`, in the log header, and keeps the card history in
   # $XDG_DATA_HOME/phos5gui (empty or relative XDG_* values are ignored).
@@ -122,12 +122,28 @@ rustPlatform.buildRustPackage (finalAttrs: {
   # (`tcp:<host>:<port>`, default port 18888), see README. It applies on top
   # of the unix patch.
   #
+  # The ble patch accepts `ble:<name|UUID>` ports: the client (proxmark3-pm5
+  # from nix-proxmark5 v0.2.0 on) opens the BLE link itself, and the GUI's own
+  # NG queries are relayed through it. It applies on top of the tcp-transport
+  # patch and adds no crates, so cargoHash stays.
+  #
+  # The port-filter patch keeps ports that cannot be a PM3 (macOS
+  # /dev/cu.Bluetooth-Incoming-Port, debug consoles) out of the detection
+  # sweep: serialport lists every tty, and opening the Bluetooth one blocks
+  # for the whole 3 s probe timeout on every run.
+  # The usb-first patch makes detection try USB ports before `tcp:` and
+  # `ble:` ones (tcp: used to come first, so a PM5 on USB and Wi-Fi at once
+  # was reached over Wi-Fi).
+  #
   # The card-blink patch makes the PM5's LED blink green for 150 ms when a
-  # scan finds a card (USB and tcp:, off with $XDG_CONFIG_HOME/phos5gui/
-  # card-blink), see README. It applies on top of the tcp-transport patch.
+  # scan finds a card (USB and tcp:, opt-in: on with
+  # `on` in $XDG_CONFIG_HOME/phos5gui/card-blink), see README. It applies on top of the usb-first patch.
   patches = [
     ./phos5gui-unix.patch
     ./phos5gui-tcp-transport.patch
+    ./phos5gui-ble.patch
+    ./phos5gui-port-filter.patch
+    ./phos5gui-usb-first.patch
     ./phos5gui-card-blink.patch
   ];
 
