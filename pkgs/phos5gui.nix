@@ -153,6 +153,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
   # The splash-detect patch: device detection during the splash screen, see README. On top of the previous patch, no new crates.
   # The ble-first-connect patch: first BLE connect while macOS asks for the PIN, see README. On top of the previous patch, no new crates.
   # The quiet-logs patch: session log once, quiet relay clients, see README. On top of the previous patch, no new crates.
+  # The tcp-resolve-once patch: resolve the tcp: host name once per app start, see README. On top of the previous patch, no new crates.
   patches = [
     ./phos5gui-unix.patch
     ./phos5gui-tcp-transport.patch
@@ -168,6 +169,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
     ./phos5gui-splash-detect.patch
     ./phos5gui-ble-first-connect.patch
     ./phos5gui-quiet-logs.patch
+    ./phos5gui-tcp-resolve-once.patch
   ];
 
   cargoRoot = "src-tauri";

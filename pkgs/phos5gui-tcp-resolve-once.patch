@@ -1,0 +1,544 @@
+diff --git a/src-tauri/src/commands/emulate.rs b/src-tauri/src/commands/emulate.rs
+index 28c2b43..60dbbb8 100644
+--- a/src-tauri/src/commands/emulate.rs
++++ b/src-tauri/src/commands/emulate.rs
+@@ -175,7 +175,11 @@ pub async fn start_emulation(
+         }
+     };
+ 
+-    let args = ["-p", port.as_str(), "-c", cmd.as_str()];
++    // The client gets the address of a `tcp:` host name resolved once per app
++    // start, not the name to look up again.
++    connection::warm_port(&port).await;
++    let client_port = crate::probe::transport::client_port(&port);
++    let args = ["-p", client_port.as_str(), "-c", cmd.as_str()];
+     let child = app
+         .shell()
+         .command("proxmark3")
+diff --git a/src-tauri/src/pm3/connection.rs b/src-tauri/src/pm3/connection.rs
+index 41b8278..43fedf5 100644
+--- a/src-tauri/src/pm3/connection.rs
++++ b/src-tauri/src/pm3/connection.rs
+@@ -329,21 +329,79 @@ fn needs_incognito(cmd: &str) -> bool {
+ /// order, and with `-f --incognito` a log file is still created (checked on
+ /// hardware, nixlab#1216). Every one-shot spawn builds its arguments here, so
+ /// no path can forget it.
+-pub(crate) fn one_shot_args<'a>(port: &'a str, cmd: &'a str) -> Vec<&'a str> {
++///
++/// A `tcp:` host name that was resolved before goes in as its address
++/// (`transport::client_port`), so the client does not look it up again.
++pub(crate) fn one_shot_args(port: &str, cmd: &str) -> Vec<String> {
+     let mut args = Vec::with_capacity(6);
+     if needs_incognito(cmd) {
+-        args.push("--incognito");
+-    }
+-    args.extend(["-p", port, "-f", "-c", cmd]);
++        args.push("--incognito".to_string());
++    }
++    args.extend([
++        "-p".to_string(),
++        transport::client_port(port),
++        "-f".to_string(),
++        "-c".to_string(),
++        cmd.to_string(),
++    ]);
+     args
+ }
+ 
++/// Resolve the host name of a `tcp:` port, once per app start, before a client
++/// is spawned for it (a no-op for everything else and when it is cached
++/// already). The lookup blocks for seconds on an mDNS name, so it runs on the
++/// blocking pool and is bounded; if it fails the client gets the name and
++/// resolves it itself, as before.
++pub(crate) async fn warm_port(port: &str) {
++    if !transport::needs_name_resolution(port) {
++        return;
++    }
++    let owned = port.to_string();
++    let lookup = tokio::task::spawn_blocking(move || transport::warm_resolution(&owned));
++    let _ = timeout(transport::RESOLVE_TIMEOUT * 2, lookup).await;
++}
++
++/// After a failed command: has the device moved to another address? If its
++/// cached address no longer accepts connections and the name now resolves to
++/// something else, true: the command may be run once more.
++async fn address_changed_after_failure(port: &str) -> bool {
++    if !transport::needs_name_resolution(port) {
++        return false;
++    }
++    let owned = port.to_string();
++    let check = tokio::task::spawn_blocking(move || {
++        transport::refresh_if_unreachable(&owned, transport::REACHABILITY_TIMEOUT)
++    });
++    matches!(
++        timeout(transport::RESOLVE_TIMEOUT * 2, check).await,
++        Ok(Ok(true))
++    )
++}
++
+ async fn execute_pm3(
+     app: &AppHandle,
+     port: &str,
+     cmd: &str,
+     wait: Duration,
+     tolerate_nonzero: bool,
++) -> Result<String, AppError> {
++    warm_port(port).await;
++    let result = execute_pm3_once(app, port, cmd, wait, tolerate_nonzero).await;
++    // A failure may just be a stale address (DHCP). Only if the address the
++    // client was given no longer answers, and the name now points elsewhere,
++    // run the command once more; any other failure is returned as it is.
++    if result.is_err() && address_changed_after_failure(port).await {
++        return execute_pm3_once(app, port, cmd, wait, tolerate_nonzero).await;
++    }
++    result
++}
++
++async fn execute_pm3_once(
++    app: &AppHandle,
++    port: &str,
++    cmd: &str,
++    wait: Duration,
++    tolerate_nonzero: bool,
+ ) -> Result<String, AppError> {
+     // Validate port format to prevent command injection via subprocess args
+     if !port_is_valid(port) {
+@@ -1158,7 +1216,7 @@ pub async fn start_persistent_session(port: &str) -> Result<Pm5Session, AppError
+         })?;
+         cmd.current_dir(dir);
+     }
+-    cmd.arg(port)
++    cmd.arg(transport::client_port(port))
+         .stdin(Stdio::piped())
+         .stdout(Stdio::piped())
+         .stderr(Stdio::piped())
+@@ -1334,7 +1392,18 @@ impl ManagedPm5Session {
+             release_ble_link();
+         }
+         let _port_guard = acquire_port_lock(port, PM3_COMMAND_TIMEOUT).await?;
+-        let session = start_persistent_session(port).await?;
++        warm_port(port).await;
++        let session = match start_persistent_session(port).await {
++            Ok(session) => session,
++            // Stale address after a DHCP change: one more try with the new one.
++            Err(e) => {
++                if address_changed_after_failure(port).await {
++                    start_persistent_session(port).await?
++                } else {
++                    return Err(e);
++                }
++            }
++        };
+         let mut guard = self.session.lock().await;
+         if let Some(old) = guard.take() {
+             old.stop().await;
+@@ -1416,6 +1485,7 @@ where
+ 
+     // Network links (tcp:) are slower than USB: stretch the caller's timeout.
+     let timeout_secs = transport::scale_timeout(port, Duration::from_secs(timeout_secs)).as_secs();
++    warm_port(port).await;
+     emit_output(app, &format!("pm3 --> {}", cmd), false);
+ 
+     // Serialise this port with direct serial queries and one-shot command
+@@ -1459,7 +1529,8 @@ fn spawn_pm3(
+     port: &str,
+     cmd: &str,
+ ) -> Result<(tauri::async_runtime::Receiver<CommandEvent>, CommandChild), AppError> {
+-    let args = ["-p", port, "-f", "-c", cmd];
++    let client_port = transport::client_port(port);
++    let args = ["-p", client_port.as_str(), "-f", "-c", cmd];
+ 
+     // Try direct binary spawn first (Tauri's externalBin places binary in same dir as executable)
+     // This uses std::process::Command with CREATE_NO_WINDOW to suppress console popups
+@@ -1756,7 +1827,7 @@ async fn probe_port(app: &AppHandle, port: &str) -> Result<String, AppError> {
+         let output_future = app
+             .shell()
+             .command(scope_name)
+-            .args(["-p", port, "-f", "-c", "hw version"])
++            .args(["-p", transport::client_port(port).as_str(), "-f", "-c", "hw version"])
+             .output();
+ 
+         let output = match timeout(detect_timeout, output_future).await {
+@@ -1866,7 +1937,7 @@ pub async fn probe_device_with_fallback(
+         let output_future = app
+             .shell()
+             .command(scope_name)
+-            .args(["-p", port, "-f", "-c", "hw version"])
++            .args(["-p", transport::client_port(port).as_str(), "-f", "-c", "hw version"])
+             .output();
+ 
+         let output = match timeout(detect_timeout, output_future).await {
+diff --git a/src-tauri/src/probe/transport.rs b/src-tauri/src/probe/transport.rs
+index e0adb38..6de391b 100644
+--- a/src-tauri/src/probe/transport.rs
++++ b/src-tauri/src/probe/transport.rs
+@@ -17,7 +17,7 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+ use std::path::PathBuf;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{LazyLock, Mutex};
+-use std::time::{Duration, Instant};
++use std::time::Duration;
+ 
+ use regex::Regex;
+ 
+@@ -435,51 +435,182 @@ pub fn is_reachable(port: &str, timeout: Duration) -> bool {
+     ok
+ }
+ 
+-/// How long a resolved address is reused. The panels poll every few seconds
+-/// and each poll opens a new connection; on macOS a lookup of an mDNS name
+-/// took 4-5 s, longer than the poll interval, so without the cache the BWM
+-/// panel discarded every answer as stale and never showed one.
+-const RESOLVE_CACHE_TTL: Duration = Duration::from_secs(60);
++/// Resolved addresses of `tcp:` host names, kept until the GUI exits.
++///
++/// A name is looked up once per app start: on macOS an mDNS name such as
++/// `Proxmark5.local` took 4-5 s to resolve, and every spawned `proxmark3`
++/// client, every NG connection and every poll looked it up again, which made
++/// all of them slow over Wi-Fi (a command took ~7 s, polls took longer than
++/// their interval). An entry is dropped only when a connection to it fails, see
++/// `refresh_if_unreachable`, `open_stream` and `is_reachable`: the device may
++/// have a new address after a DHCP change.
++#[derive(Default)]
++struct ResolveCache {
++    entries: HashMap<(String, u16), Vec<SocketAddr>>,
++}
+ 
+-static RESOLVE_CACHE: LazyLock<Mutex<HashMap<(String, u16), (Vec<SocketAddr>, Instant)>>> =
+-    LazyLock::new(|| Mutex::new(HashMap::new()));
++type ResolveResult = std::io::Result<Vec<SocketAddr>>;
+ 
+-fn cache_key(host: &str, port: u16) -> (String, u16) {
+-    (host.to_ascii_lowercase(), port)
+-}
++impl ResolveCache {
++    fn get(&self, host: &str, port: u16) -> Option<Vec<SocketAddr>> {
++        self.entries.get(&cache_key(host, port)).cloned()
++    }
+ 
+-/// Resolve `host:port`, reusing a recent answer. IPv4 literals skip the cache.
+-fn resolve(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+-    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+-        return Ok(vec![SocketAddr::from((ip, port))]);
++    /// The cached addresses, or the result of `resolver` (cached on success).
++    fn resolve_with(
++        &mut self,
++        host: &str,
++        port: u16,
++        resolver: impl FnOnce(&str, u16) -> ResolveResult,
++    ) -> ResolveResult {
++        if let Some(addrs) = self.get(host, port) {
++            return Ok(addrs);
++        }
++        let addrs = nonempty(resolver(host, port)?)?;
++        self.entries.insert(cache_key(host, port), addrs.clone());
++        Ok(addrs)
++    }
++
++    fn forget(&mut self, host: &str, port: u16) {
++        self.entries.remove(&cache_key(host, port));
+     }
+-    let key = cache_key(host, port);
+-    if let Ok(cache) = RESOLVE_CACHE.lock() {
+-        if let Some((addrs, at)) = cache.get(&key) {
+-            if at.elapsed() < RESOLVE_CACHE_TTL {
+-                return Ok(addrs.clone());
++
++    /// Look the name up again. Returns whether the answer differs from the
++    /// cached one (the same addresses in another order do not count). If the
++    /// lookup fails nothing is cached and the answer counts as unchanged.
++    fn refresh_with(
++        &mut self,
++        host: &str,
++        port: u16,
++        resolver: impl FnOnce(&str, u16) -> ResolveResult,
++    ) -> bool {
++        let old = self.entries.remove(&cache_key(host, port));
++        match resolver(host, port).and_then(nonempty) {
++            Ok(new) => {
++                let changed = old.as_ref().is_none_or(|old| !same_addresses(old, &new));
++                self.entries.insert(cache_key(host, port), new);
++                changed
+             }
++            Err(_) => false,
+         }
+     }
+-    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
++}
++
++fn nonempty(addrs: Vec<SocketAddr>) -> ResolveResult {
+     if addrs.is_empty() {
+         return Err(std::io::Error::new(
+             std::io::ErrorKind::NotFound,
+             "no address found",
+         ));
+     }
+-    if let Ok(mut cache) = RESOLVE_CACHE.lock() {
+-        cache.insert(key, (addrs.clone(), Instant::now()));
+-    }
+     Ok(addrs)
+ }
+ 
++fn same_addresses(a: &[SocketAddr], b: &[SocketAddr]) -> bool {
++    let sorted = |list: &[SocketAddr]| {
++        let mut v = list.to_vec();
++        v.sort();
++        v
++    };
++    sorted(a) == sorted(b)
++}
++
++fn system_resolver(host: &str, port: u16) -> ResolveResult {
++    Ok((host, port).to_socket_addrs()?.collect())
++}
++
++static RESOLVE_CACHE: LazyLock<Mutex<ResolveCache>> =
++    LazyLock::new(|| Mutex::new(ResolveCache::default()));
++
++fn cache() -> std::sync::MutexGuard<'static, ResolveCache> {
++    RESOLVE_CACHE.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++fn cache_key(host: &str, port: u16) -> (String, u16) {
++    (host.to_ascii_lowercase(), port)
++}
++
++/// Resolve `host:port`, reusing the answer of an earlier lookup. IPv4 literals
++/// skip the cache. Blocking, and holds the cache while it looks a name up, so
++/// callers racing for the same name cause one lookup, not several.
++fn resolve(host: &str, port: u16) -> ResolveResult {
++    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
++        return Ok(vec![SocketAddr::from((ip, port))]);
++    }
++    cache().resolve_with(host, port, system_resolver)
++}
++
+ /// Drop a cached answer after a failed connection: the device may have a new
+ /// address (DHCP), so the next attempt looks the name up again.
+ fn forget_resolution(host: &str, port: u16) {
+-    if let Ok(mut cache) = RESOLVE_CACHE.lock() {
+-        cache.remove(&cache_key(host, port));
++    cache().forget(host, port);
++}
++
++/// The first IPv4 address in `addrs`. The client's `tcp:` parser takes no IPv6
++/// literal, so an IPv6-only answer gives nothing.
++fn first_ipv4(addrs: &[SocketAddr]) -> Option<std::net::Ipv4Addr> {
++    addrs.iter().find_map(|a| match a {
++        SocketAddr::V4(v4) => Some(*v4.ip()),
++        SocketAddr::V6(_) => None,
++    })
++}
++
++/// The port string to hand to a spawned `proxmark3` client: `tcp:<ipv4>:<port>`
++/// for a `tcp:` host name that has been resolved before, so the client does not
++/// look the name up again for every command. Everything else (USB, `ble:`, an
++/// address, a name not resolved yet or without an IPv4 address) comes back
++/// unchanged. Never blocks: only the cache is read, `warm_resolution` fills it.
++///
++/// The GUI, its logs and its locks keep the configured name; only the argument
++/// of the client process changes.
++pub fn client_port(port: &str) -> String {
++    let Some((host, number)) = parse_tcp_port(port) else {
++        return port.to_string();
++    };
++    if !needs_name_resolution(port) {
++        return port.to_string();
+     }
++    cache()
++        .get(&host, number)
++        .and_then(|addrs| first_ipv4(&addrs))
++        .map(|ip| format!("{TCP_PREFIX}{ip}:{number}"))
++        .unwrap_or_else(|| port.to_string())
++}
++
++/// Resolve the host name of a `tcp:` port now, if it has one that is not
++/// cached yet, so `client_port` can use the answer. Blocking (an mDNS lookup
++/// takes seconds): async callers run it through `spawn_blocking`. A failed
++/// lookup is not an error here; the client then resolves the name itself.
++pub fn warm_resolution(port: &str) {
++    if let Some((host, number)) = parse_tcp_port(port) {
++        if needs_name_resolution(port) {
++            let _ = resolve(&host, number);
++        }
++    }
++}
++
++/// After a failed command on `port`: if its resolved address no longer accepts
++/// connections, look the name up again. Returns true if the address changed,
++/// which is the one case where running the command once more can help, and
++/// where it cannot repeat an effect, since nothing reached the device before.
++/// Blocking, see `warm_resolution`.
++pub fn refresh_if_unreachable(port: &str, timeout: Duration) -> bool {
++    let Some((host, number)) = parse_tcp_port(port) else {
++        return false;
++    };
++    if !needs_name_resolution(port) {
++        return false;
++    }
++    let Some(cached) = cache().get(&host, number) else {
++        return false;
++    };
++    if cached
++        .iter()
++        .any(|addr| TcpStream::connect_timeout(addr, timeout).is_ok())
++    {
++        return false;
++    }
++    cache().refresh_with(&host, number, system_resolver)
+ }
+ 
+ /// Whether a persistent client session currently holds the BLE link.
+@@ -532,14 +663,30 @@ pub fn open_stream(
+             let fail = |e: &dyn std::fmt::Display| {
+                 AppError::CommandFailed(format!("Failed to connect to {host}:{number}: {e}"))
+             };
++            let connect = |addr: SocketAddr| TcpStream::connect_timeout(&addr, timeout);
+             let addr = *resolve(&host, number)
+                 .map_err(|e| fail(&e))?
+                 .first()
+                 .ok_or_else(|| fail(&"no address found"))?;
+-            let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| {
+-                forget_resolution(&host, number);
+-                fail(&e)
+-            })?;
++            let stream = match connect(addr) {
++                Ok(stream) => stream,
++                Err(first) => {
++                    // The cached address may be stale (DHCP change): look the
++                    // name up again and, if the answer differs, try once more.
++                    forget_resolution(&host, number);
++                    let fresh = resolve(&host, number)
++                        .ok()
++                        .and_then(|addrs| addrs.first().copied())
++                        .filter(|fresh| *fresh != addr);
++                    match fresh {
++                        Some(fresh) => connect(fresh).map_err(|e| {
++                            forget_resolution(&host, number);
++                            fail(&e)
++                        })?,
++                        None => return Err(fail(&first)),
++                    }
++                }
++            };
+             stream.set_read_timeout(Some(timeout)).map_err(|e| fail(&e))?;
+             stream.set_write_timeout(Some(timeout)).map_err(|e| fail(&e))?;
+             // NG frames are small request/response pairs; Nagle would delay them.
+@@ -945,22 +1092,105 @@ mod tests {
+     #[test]
+     fn resolution_is_cached_and_forgotten() {
+         let first = resolve("localhost", 18888).expect("resolve localhost");
+-        assert!(RESOLVE_CACHE
+-            .lock()
+-            .unwrap()
+-            .contains_key(&cache_key("LOCALHOST", 18888)));
++        assert!(cache().get("LOCALHOST", 18888).is_some());
+         assert_eq!(resolve("LocalHost", 18888).unwrap(), first);
+         forget_resolution("localhost", 18888);
+-        assert!(!RESOLVE_CACHE
+-            .lock()
+-            .unwrap()
+-            .contains_key(&cache_key("localhost", 18888)));
++        assert!(cache().get("localhost", 18888).is_none());
+         // IPv4 literals are never cached.
+         resolve("127.0.0.1", 18888).unwrap();
+-        assert!(!RESOLVE_CACHE
+-            .lock()
+-            .unwrap()
+-            .contains_key(&cache_key("127.0.0.1", 18888)));
++        assert!(cache().get("127.0.0.1", 18888).is_none());
++    }
++
++    fn addr(ip: &str, port: u16) -> SocketAddr {
++        format!("{ip}:{port}").parse().unwrap()
++    }
++
++    #[test]
++    fn a_name_is_looked_up_once_and_the_answer_kept() {
++        let mut cache = ResolveCache::default();
++        let mut lookups = 0;
++        for _ in 0..5 {
++            let got = cache
++                .resolve_with("Proxmark5.local", 18888, |_, p| {
++                    lookups += 1;
++                    Ok(vec![addr("192.168.1.77", p)])
++                })
++                .unwrap();
++            assert_eq!(got, [addr("192.168.1.77", 18888)]);
++        }
++        assert_eq!(lookups, 1);
++        // The name is case-insensitive, like the per-port lock.
++        cache
++            .resolve_with("PROXMARK5.LOCAL", 18888, |_, _| panic!("looked up again"))
++            .unwrap();
++    }
++
++    #[test]
++    fn a_failed_or_empty_lookup_is_not_cached() {
++        let mut cache = ResolveCache::default();
++        assert!(cache
++            .resolve_with("pm5.local", 1, |_, _| Err(std::io::ErrorKind::TimedOut.into()))
++            .is_err());
++        assert!(cache.resolve_with("pm5.local", 1, |_, _| Ok(vec![])).is_err());
++        assert!(cache.get("pm5.local", 1).is_none());
++    }
++
++    #[test]
++    fn refresh_reports_a_changed_address_and_keeps_the_new_one() {
++        let mut cache = ResolveCache::default();
++        cache
++            .resolve_with("pm5.local", 18888, |_, p| Ok(vec![addr("10.0.0.5", p)]))
++            .unwrap();
++        // Same address again (also in another order): not a change.
++        assert!(!cache.refresh_with("pm5.local", 18888, |_, p| Ok(vec![addr("10.0.0.5", p)])));
++        // DHCP handed out another one.
++        assert!(cache.refresh_with("pm5.local", 18888, |_, p| Ok(vec![addr("10.0.0.9", p)])));
++        assert_eq!(cache.get("pm5.local", 18888), Some(vec![addr("10.0.0.9", 18888)]));
++        // A failing lookup changes nothing it could retry with.
++        assert!(!cache.refresh_with("pm5.local", 18888, |_, _| Err(std::io::ErrorKind::TimedOut.into())));
++    }
++
++    #[test]
++    fn the_client_gets_the_resolved_ipv4_address_and_the_ui_keeps_the_name() {
++        let name = "tcp:pinned-test.local:18888";
++        // Not resolved yet: the name goes through unchanged.
++        assert_eq!(client_port(name), name);
++        cache()
++            .resolve_with("pinned-test.local", 18888, |_, p| {
++                Ok(vec![addr("[fe80::1]", p), addr("192.168.1.77", p)])
++            })
++            .unwrap();
++        // IPv6 is skipped, the client's tcp: parser cannot take it.
++        assert_eq!(client_port(name), "tcp:192.168.1.77:18888");
++        // Case of the name does not matter.
++        assert_eq!(client_port("tcp:PINNED-test.LOCAL:18888"), "tcp:192.168.1.77:18888");
++        // Everything that is not a named tcp: port is untouched.
++        for p in ["tcp:10.0.0.1:18888", "ble:Proxmark5", "/dev/cu.usbmodem1101", "COM3"] {
++            assert_eq!(client_port(p), p);
++        }
++        // IPv6-only answer: keep the name.
++        cache()
++            .resolve_with("v6only-test.local", 18888, |_, p| Ok(vec![addr("[fe80::1]", p)]))
++            .unwrap();
++        assert_eq!(client_port("tcp:v6only-test.local:18888"), "tcp:v6only-test.local:18888");
++        forget_resolution("pinned-test.local", 18888);
++        forget_resolution("v6only-test.local", 18888);
++    }
++
++    #[test]
++    fn a_reachable_cached_address_is_not_looked_up_again() {
++        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
++        let number = listener.local_addr().unwrap().port();
++        cache()
++            .resolve_with("reachable-test.local", number, |_, p| Ok(vec![addr("127.0.0.1", p)]))
++            .unwrap();
++        let port = format!("tcp:reachable-test.local:{number}");
++        assert!(!refresh_if_unreachable(&port, Duration::from_millis(500)));
++        // Names that were never resolved, addresses and USB have nothing to refresh.
++        assert!(!refresh_if_unreachable("tcp:never-resolved.local:1", Duration::from_millis(100)));
++        assert!(!refresh_if_unreachable("tcp:127.0.0.1:1", Duration::from_millis(100)));
++        assert!(!refresh_if_unreachable("/dev/ttyACM0", Duration::from_millis(100)));
++        forget_resolution("reachable-test.local", number);
+     }
+ 
+     #[test]

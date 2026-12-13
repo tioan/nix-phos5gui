@@ -108,7 +108,7 @@ What was tested on a PM5 with BWM from macOS (2026-12-12): `tcp:` over Wi-Fi, `b
   echo 'tcp:192.168.1.77:18888' > ~/.config/phos5gui/tcp-ports
   ```
 
-- skips a `tcp:` candidate that does not accept a connection within 1.5 s, so a switched-off BWM costs one short wait per scan instead of the full tripled detect timeout (about 9 s); a host name such as `Proxmark5.local` gets up to 6 s more for the lookup, because macOS took 4-5 s to resolve the BWM's mDNS name. The GUI keeps a resolved address for 60 s (and looks it up again after a failed connection), so the panels' polls are not slowed down; every `proxmark3` call still resolves the name itself, so an IP address is faster where it is fixed;
+- skips a `tcp:` candidate that does not accept a connection within 1.5 s, so a switched-off BWM costs one short wait per scan instead of the full tripled detect timeout (about 9 s); a host name such as `Proxmark5.local` gets up to 6 s more for the lookup, because macOS took 4-5 s to resolve the BWM's mDNS name. The GUI resolves a name once per app start and keeps the address until a connection to it fails (see the tcp-resolve-once patch below), so the panels' polls and every spawned `proxmark3` call are not slowed down by the lookup;
 - timeouts are three times longer on `tcp:` links;
 - firmware, bootrom and FPGA flashing is refused unless the PM5 is connected over USB.
 
@@ -184,6 +184,12 @@ Not verified: the dialog in a running GUI and the commands against a real BWM.
 
 - the output of a command is written to the session log once, in its "raw output" block; the extra `[out]` lines are gone (the terminal panel still shows it). Messages that are not command output are logged as before;
 - the clients the GUI starts to relay its own NG queries over `ble:` (the BWM panel polls every 5 s) run with `--incognito` before `-f`, so they leave no history and no new file in `~/.local/state/proxmark3/logs/`. Commands the user triggers log as before.
+
+`pkgs/phos5gui-tcp-resolve-once.patch`, a `tcp:` host name is resolved once per app start:
+
+- the first lookup of a name such as `Proxmark5.local` (4-5 s with mDNS on macOS) is kept until the GUI exits; the spawned `proxmark3` clients get `-p tcp:<ipv4>:<port>` and the GUI's own NG connections use the same address. The UI, the logs and the per-port lock keep the name from `tcp-ports`. An IPv6-only answer is not passed on (the client's `tcp:` parser takes no IPv6 literal), the client then gets the name;
+- the address is looked up again only when it fails: a NG connection that cannot connect looks the name up again and retries once if the answer differs; a command or session start that fails checks whether the cached address still accepts connections and, if not and the name now points elsewhere, runs once more. Nothing is retried while the old address still answers, so no command is repeated by mistake;
+- not done: reusing one client session for routine queries (every command is still its own `proxmark3` process).
 
 `tauri.conf.json` is changed at build time: no Windows sidecar and DLLs, only the chosen firmware and the capabilities manifest as resources. The FPGA image comes from the client's own resources.
 
