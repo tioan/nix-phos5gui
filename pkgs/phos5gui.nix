@@ -147,6 +147,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
   # The card-blink patch makes the PM5's LED flash green three times when a
   # scan finds a card (USB and tcp:, opt-in: on with
   # `on` in $XDG_CONFIG_HOME/phos5gui/card-blink), see README. It applies on top of the ble-pairing patch, the last of the chain.
+  # The port-flag patch: phosphor: --port flag for the device port, see README. On top of the previous patch, no new crates.
   patches = [
     ./phos5gui-unix.patch
     ./phos5gui-tcp-transport.patch
@@ -156,6 +157,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
     ./phos5gui-wifi-setup.patch
     ./phos5gui-ble-pairing.patch
     ./phos5gui-card-blink.patch
+    ./phos5gui-port-flag.patch
   ];
 
   cargoRoot = "src-tauri";
