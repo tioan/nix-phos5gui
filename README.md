@@ -74,9 +74,10 @@ A PM5 BWM can be used without a cable. This is the short version for users; the 
 - Wi-Fi setup: the "WI-FI SETUP" button in the BWM panel runs `pm5 bwm wifi on|status|off` over the active link and offers to switch to the `tcp:` address it finds. Add that address to `tcp-ports` to keep it after the GUI exits.
 - Flashing firmware, bootrom and FPGA works over USB only. Over `tcp:` and `ble:` the GUI refuses it.
 - macOS asks for Bluetooth access the first time a `ble:` port is used. Allow it for the app that started the GUI (Terminal, or the `.app`). If you denied it, switch it on again under System Settings, Privacy & Security, Bluetooth.
-- A BLE link is not encrypted unless the BWM requires pairing. The setup dialog warns about this and sends the Wi-Fi password only after you confirm. Do the Wi-Fi setup over USB if you can.
+- A BLE link is not encrypted unless the BWM requires pairing. Turn pairing on with `pm5 bwm ble pairing --on -k <pin>` (check it with `pm5 bwm ble status`). The setup dialog asks the BWM: without pairing it warns and sends the Wi-Fi password only after you confirm. Do the Wi-Fi setup over USB if you can.
+- The Wi-Fi password is not kept: the GUI does not log it, and `pm5 bwm wifi on` runs as its own client with `--incognito`, so the client writes it neither to its history nor to its session log. While that client runs, the password is visible in its argument list to other local users (`ps`).
 
-What was tested: the patches apply and the package builds. What was not: Wi-Fi, BLE and the setup dialog on a real BWM, and the macOS Bluetooth prompt. Treat all three as untested on hardware.
+What was tested on a PM5 with BWM from macOS (2026-12-12): `tcp:` over Wi-Fi, `ble:` with the client's own BLE support, and the macOS Bluetooth prompt. Not yet tested on hardware: the Wi-Fi setup dialog and its `--incognito` client run.
 
 ## Changes to upstream
 
