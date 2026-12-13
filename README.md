@@ -170,6 +170,11 @@ Not verified: the dialog in a running GUI and the commands against a real BWM.
 - every poll used to invalidate the one before it. Over `tcp:` or `ble:` an answer takes longer than the 5 s interval, so each answer arrived already stale and was dropped, and the panel stayed on "No telemetry yet" until a manual REFRESH. Now an answer is dropped only when the port or the capability changed;
 - polls do not overlap: a tick, or REFRESH, while a query is still running waits for that query (REFRESH shows its busy state until it ends).
 
+`pkgs/phos5gui-splash-detect.patch`, device detection no longer waits for the splash screen:
+
+- cause (upstream): the splash screen restarted its whole timer schedule on every phase change, so it cycled between two phases and never ended by itself; the app, and with it the auto-connect, only went on after a key press or click. The timers run once now and the splash ends after about 7 s;
+- detection starts at once, behind the splash screen (the wizard state is mounted from the start). The auto-connect of the main view sees it running or finished and does not start a second one.
+
 `tauri.conf.json` is changed at build time: no Windows sidecar and DLLs, only the chosen firmware and the capabilities manifest as resources. The FPGA image comes from the client's own resources.
 
 ## Updating

@@ -150,6 +150,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
   # The port-flag patch: phosphor: --port flag for the device port, see README. On top of the previous patch, no new crates.
   # The upstream-sync patch: version check and dead parsers, see README. On top of the previous patch, no new crates.
   # The bwm-poll patch: BWM panel polling over slow links, see README. On top of the previous patch, no new crates.
+  # The splash-detect patch: device detection during the splash screen, see README. On top of the previous patch, no new crates.
   patches = [
     ./phos5gui-unix.patch
     ./phos5gui-tcp-transport.patch
@@ -162,6 +163,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
     ./phos5gui-port-flag.patch
     ./phos5gui-upstream-sync.patch
     ./phos5gui-bwm-poll.patch
+    ./phos5gui-splash-detect.patch
   ];
 
   cargoRoot = "src-tauri";

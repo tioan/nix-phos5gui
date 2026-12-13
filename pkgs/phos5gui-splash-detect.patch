@@ -1,0 +1,122 @@
+diff --git a/src/App.tsx b/src/App.tsx
+index 41ae1e9..a0337ba 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -1,4 +1,4 @@
+-import { useState } from 'react';
++import { useEffect, useRef, useState } from 'react';
+ import './styles/globals.css';
+ import { BootSequence } from './components/matrix/BootSequence';
+ import { MainLayoutShell } from './components/layout/MainLayoutShell';
+@@ -7,6 +7,25 @@ import { CrtOverlay } from './components/matrix/CrtOverlay';
+ import { WizardProvider } from './hooks/WizardProvider';
+ import { SettingsProvider } from './hooks/useSettings';
+ import { TerminalLogProvider } from './hooks/useTerminalLog';
++import { useWizard } from './hooks/useWizard';
++
++/**
++ * Starts device detection while the splash screen runs, so it does not wait for
++ * a key press or for the splash to end. The wizard state outlives the splash
++ * (the providers stay mounted), and the shell's own auto-connect then sees a
++ * detection under way or finished and does not start a second one.
++ */
++function DetectDuringSplash() {
++  const wizard = useWizard();
++  const started = useRef(false);
++  useEffect(() => {
++    if (started.current || wizard.isLoading) return;
++    if (wizard.context.port !== null || wizard.context.errorMessage) return;
++    started.current = true;
++    wizard.detect();
++  }, [wizard.detect, wizard.isLoading, wizard.context.port, wizard.context.errorMessage]);
++  return null;
++}
+ 
+ function App() {
+   const [booted, setBooted] = useState(false);
+@@ -14,17 +33,20 @@ function App() {
+   return (
+     <>
+       <MatrixRain rainState={booted ? 'idle' : 'scanning'} />
+-      {booted ? (
+-        <WizardProvider>
+-          <SettingsProvider>
+-            <TerminalLogProvider>
++      <WizardProvider>
++        <SettingsProvider>
++          <TerminalLogProvider>
++            {booted ? (
+               <MainLayoutShell />
+-            </TerminalLogProvider>
+-          </SettingsProvider>
+-        </WizardProvider>
+-      ) : (
+-        <BootSequence onComplete={() => setBooted(true)} />
+-      )}
++            ) : (
++              <>
++                <DetectDuringSplash />
++                <BootSequence onComplete={() => setBooted(true)} />
++              </>
++            )}
++          </TerminalLogProvider>
++        </SettingsProvider>
++      </WizardProvider>
+       <CrtOverlay />
+     </>
+   );
+diff --git a/src/components/matrix/BootSequence.tsx b/src/components/matrix/BootSequence.tsx
+index 1b9c1b9..e9e03d6 100644
+--- a/src/components/matrix/BootSequence.tsx
++++ b/src/components/matrix/BootSequence.tsx
+@@ -1,4 +1,4 @@
+-import { useState, useEffect, useCallback } from 'react';
++import { useState, useEffect, useCallback, useRef } from 'react';
+ import { useTypewriter } from '../../hooks/useTypewriter';
+ import { APP_VERSION } from '../../version';
+ 
+@@ -54,10 +54,19 @@ export function BootSequence({ onComplete }: BootSequenceProps) {
+     18,
+   );
+ 
++  // The timers below run once. They used to depend on `phase`, so every phase
++  // change cancelled them and started the whole schedule again: the splash
++  // cycled between phases 2 and 3 and never finished by itself, and the app
++  // only went on after a key press or click.
++  const onCompleteRef = useRef(onComplete);
++  useEffect(() => {
++    onCompleteRef.current = onComplete;
++  }, [onComplete]);
++
+   const skip = useCallback(() => {
+     setPhase(5);
+-    onComplete();
+-  }, [onComplete]);
++    onCompleteRef.current();
++  }, []);
+ 
+   // Cursor blink for phase 1
+   useEffect(() => {
+@@ -68,7 +77,6 @@ export function BootSequence({ onComplete }: BootSequenceProps) {
+ 
+   // Phase transitions
+   useEffect(() => {
+-    if (phase >= 5) return;
+     const timers: ReturnType<typeof setTimeout>[] = [];
+ 
+     timers.push(setTimeout(() => setPhase(2), TITLE_START));
+@@ -90,12 +98,12 @@ export function BootSequence({ onComplete }: BootSequenceProps) {
+     timers.push(
+       setTimeout(() => {
+         setPhase(5);
+-        onComplete();
++        onCompleteRef.current();
+       }, COMPLETE_TIME),
+     );
+ 
+     return () => timers.forEach(clearTimeout);
+-  }, [onComplete, phase]);
++  }, []);
+ 
+   // Scramble animation tick (~30fps during boot lines)
+   useEffect(() => {
