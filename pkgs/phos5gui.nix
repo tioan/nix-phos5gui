@@ -135,7 +135,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
   # `ble:` ones (tcp: used to come first, so a PM5 on USB and Wi-Fi at once
   # was reached over Wi-Fi).
   #
-  # The card-blink patch makes the PM5's LED blink green for 150 ms when a
+  # The card-blink patch makes the PM5's LED flash green three times when a
   # scan finds a card (USB and tcp:, opt-in: on with
   # `on` in $XDG_CONFIG_HOME/phos5gui/card-blink), see README. It applies on top of the usb-first patch.
   patches = [
