@@ -191,6 +191,12 @@ Not verified: the dialog in a running GUI and the commands against a real BWM.
 - the address is looked up again only when it fails: a NG connection that cannot connect looks the name up again and retries once if the answer differs; a command or session start that fails checks whether the cached address still accepts connections and, if not and the name now points elsewhere, runs once more. Nothing is retried while the old address still answers, so no command is repeated by mistake;
 - not done: reusing one client session for routine queries (every command is still its own `proxmark3` process).
 
+`pkgs/phos5gui-card-blink-ble.patch`, the card-found blink over `ble:` too (on top of the card-blink patch):
+
+- over `ble:` the blink goes through the client, never through a second BLE connection: as one `script run phos5gui-blink.lua` in the persistent session if that holds the link, otherwise as one `proxmark3 --incognito -p ble:… -l phos5gui-blink.lua` for the whole blink (one connect, not one per frame). The script sends green, waits, sends `[0, 0, 0]` and repeats; the release is sent after every flash, also when the green frame failed. It is written to the dumps directory on first use, like the NG relay script;
+- the blink never waits for the link: if the BLE lock is taken, an exchange is running or the session is busy, it is skipped and the reason goes to the session log, with the time a blink took ("Card blink on ble:… took N ms"). A scan right after a blink waits for the port lock like for any client, it does not fail as busy;
+- how long the one-shot blink takes without a session is not measured yet (it costs one BLE connect); the log line above is there to measure it.
+
 `tauri.conf.json` is changed at build time: no Windows sidecar and DLLs, only the chosen firmware and the capabilities manifest as resources. The FPGA image comes from the client's own resources.
 
 ## Updating

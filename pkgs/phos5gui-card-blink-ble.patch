@@ -1,0 +1,642 @@
+diff --git a/src-tauri/src/pm3/connection.rs b/src-tauri/src/pm3/connection.rs
+index 43fedf5..f9da0bb 100644
+--- a/src-tauri/src/pm3/connection.rs
++++ b/src-tauri/src/pm3/connection.rs
+@@ -1333,6 +1333,18 @@ impl crate::probe::client_ng::SessionSender for SessionRelay {
+             AppError::Timeout("The PM5 session did not answer the NG query in time".into())
+         })?
+     }
++
++    fn try_send(&self, line: &str) -> Result<Option<String>, AppError> {
++        let (tx, rx) = std::sync::mpsc::channel();
++        let session = self.session.clone();
++        let line = line.to_string();
++        self.runtime.spawn(async move {
++            let _ = tx.send(try_send_to_session(&session, &line).await);
++        });
++        rx.recv_timeout(SESSION_RELAY_TIMEOUT).map_err(|_| {
++            AppError::Timeout("The PM5 session did not answer the blink in time".into())
++        })?
++    }
+ }
+ 
+ /// Give the BLE link back: no session holds it any more, so one-shot clients
+@@ -1350,6 +1362,25 @@ async fn send_to_session(
+     cmd: &str,
+ ) -> Result<String, AppError> {
+     let mut guard = session.lock().await;
++    run_in_session(&mut guard, cmd).await
++}
++
++/// `send_to_session` without waiting: `Ok(None)` if the session is busy with
++/// another command.
++async fn try_send_to_session(
++    session: &tokio::sync::Mutex<Option<Pm5Session>>,
++    cmd: &str,
++) -> Result<Option<String>, AppError> {
++    let Ok(mut guard) = session.try_lock() else {
++        return Ok(None);
++    };
++    run_in_session(&mut guard, cmd).await.map(Some)
++}
++
++async fn run_in_session(
++    guard: &mut tokio::sync::MutexGuard<'_, Option<Pm5Session>>,
++    cmd: &str,
++) -> Result<String, AppError> {
+     let active = guard.as_mut().ok_or_else(|| {
+         AppError::CommandFailed("No active PM5 session. Start one first.".into())
+     })?;
+diff --git a/src-tauri/src/probe/card_blink.rs b/src-tauri/src/probe/card_blink.rs
+index 1cb8bd3..ad91e4c 100644
+--- a/src-tauri/src/probe/card_blink.rs
++++ b/src-tauri/src/probe/card_blink.rs
+@@ -13,6 +13,14 @@
+ //! with a CRC where USB sends the postamble magic; `read_ng_response` takes
+ //! both).
+ //!
++//! Over `ble:` the GUI has no link of its own and BLE allows one connection at
++//! a time, so the blink goes through the client (see `client_ng::blink`): as a
++//! single script run in the session that holds the link, or, with no session,
++//! as one client process for the whole blink (one connect, not one per frame).
++//! It never waits for the link: if the BLE lock is taken, an exchange is
++//! running or the session is busy, the blink is skipped and the reason goes to
++//! the session log, together with how long a blink took.
++//!
+ //! "Busy" means two things: the per-port lock is taken (a one-shot or
+ //! streaming client is running), or the interactive session's client has the
+ //! port open (`ManagedPm5Session::is_active_on`; that session holds the lock
+@@ -37,6 +45,7 @@ use tokio::time::sleep;
+ 
+ use crate::error::AppError;
+ use crate::pm5::commands::CMD_PM5_RGB_SET;
++use crate::probe::client_ng;
+ use crate::probe::ng_protocol::{build_ng_frame, port_serial_lock, read_ng_response};
+ use crate::probe::transport;
+ 
+@@ -110,20 +119,20 @@ pub fn is_pm5_model(model: &str) -> bool {
+     upper.contains("PM5") || upper.contains("PROXMARK5")
+ }
+ 
+-/// Whether a blink applies to this device and link: a PM5 on a USB serial
+-/// or `tcp:` port. `ble:` is left out on purpose: BLE is a single slow link
+-/// (tracked separately).
++/// Whether a blink applies to this device and link: a PM5 on a USB serial,
++/// `tcp:` or `ble:` port.
+ pub fn applies_to(model: &str, port: &str) -> bool {
+-    is_pm5_model(model)
+-        && matches!(
+-            transport::classify_port(port),
+-            Some(transport::PortKind::Serial | transport::PortKind::Tcp { .. })
+-        )
++    is_pm5_model(model) && transport::classify_port(port).is_some()
+ }
+ 
+-/// All conditions known before the port is tried.
++/// All conditions known before the port is tried. A session whose client has
++/// the port open rules out a blink on USB and `tcp:`, where the GUI writes on
++/// its own stream; over `ble:` such a session is the way to blink, the blink
++/// runs inside it.
+ pub fn should_blink(model: &str, port: &str, session_active: bool, enabled: bool) -> bool {
+-    enabled && !session_active && applies_to(model, port)
++    enabled
++        && applies_to(model, port)
++        && (!session_active || transport::is_ble_port(port))
+ }
+ 
+ /// Why a blink failed, and whether a flash had been acknowledged before.
+@@ -251,8 +260,45 @@ async fn blink_within(port: &str, window: Duration) -> Result<(), AppError> {
+     result
+ }
+ 
++/// Timeout of the device's reply to each frame of a `ble:` blink, in the
++/// client.
++const BLE_FRAME_WAIT: Duration = Duration::from_millis(2000);
++
++/// Blink over `ble:` through the client, once, if nothing else uses the link.
++/// There is no retry window: the blink is a courtesy, and waiting for the link
++/// would hold up what the user does next. The BLE lock is shared by every
++/// `ble:` port and held by every client the GUI starts, so a taken lock means
++/// the link is busy.
++async fn blink_ble(port: &str) -> Result<(), AppError> {
++    let guard = port_serial_lock(port)
++        .try_lock_owned()
++        .map_err(|_| AppError::CommandFailed("the BLE link is busy, no blink".into()))?;
++    let params = client_ng::BlinkParams {
++        flashes: FLASHES,
++        on: FLASH_ON,
++        off: FLASH_OFF,
++        wait: BLE_FRAME_WAIT,
++    };
++    let started = Instant::now();
++    let owned = port.to_string();
++    let result = tokio::task::spawn_blocking(move || client_ng::blink(&owned, &params))
++        .await
++        .map_err(|e| AppError::CommandFailed(format!("blink task failed: {e}")))?;
++    note(&format!(
++        "Card blink on {port} took {} ms ({})",
++        started.elapsed().as_millis(),
++        if result.is_ok() { "ok" } else { "failed" }
++    ));
++    sleep(RELEASE_PAUSE).await;
++    drop(guard);
++    result
++}
++
+ /// Blink once on `port` if nothing else uses it.
+ async fn blink(port: &str) -> Result<(), AppError> {
++    if transport::is_ble_port(port) {
++        return blink_ble(port).await;
++    }
+     blink_within(port, retry_window(port)).await
+ }
+ 
+@@ -329,20 +375,27 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn applies_to_pm5_on_usb_and_tcp() {
++    fn applies_to_pm5_on_usb_tcp_and_ble() {
+         assert!(applies_to("Proxmark5", "/dev/ttyACM0"));
+         assert!(applies_to("PM5 RDV", "COM3"));
+         assert!(applies_to("Proxmark5", "tcp:192.168.4.1:18888"));
+         assert!(!applies_to("Proxmark3 RDV4", "/dev/ttyACM0"));
+         assert!(!applies_to("Proxmark3 RDV4", "tcp:192.168.4.1:18888"));
+         assert!(!applies_to("Proxmark5", "not a port"));
++        assert!(applies_to("Proxmark5", "ble:Proxmark5"));
++        assert!(applies_to("PM5 RDV", "ble:Proxmark5"));
++        assert!(!applies_to("Proxmark3 RDV4", "ble:Proxmark5"));
+     }
+ 
+     #[test]
+-    fn ble_ports_never_blink() {
+-        assert!(!applies_to("Proxmark5", "ble:Proxmark5"));
+-        assert!(!applies_to("PM5 RDV", "ble:Proxmark5"));
+-        assert!(!should_blink("Proxmark5", "ble:Proxmark5", false, true));
++    fn ble_blinks_only_when_enabled_with_or_without_a_session() {
++        // Without the setting nothing is sent, over any link.
++        assert!(!should_blink("Proxmark5", "ble:Proxmark5", false, false));
++        assert!(!should_blink("Proxmark5", "ble:Proxmark5", true, false));
++        // A session holding the BLE link is how the blink is sent, not a reason to skip.
++        assert!(should_blink("Proxmark5", "ble:Proxmark5", false, true));
++        assert!(should_blink("Proxmark5", "ble:Proxmark5", true, true));
++        assert!(!should_blink("Proxmark3 RDV4", "ble:Proxmark5", false, true));
+     }
+ 
+     #[test]
+diff --git a/src-tauri/src/probe/client_ng.rs b/src-tauri/src/probe/client_ng.rs
+index 26bed92..1107857 100644
+--- a/src-tauri/src/probe/client_ng.rs
++++ b/src-tauri/src/probe/client_ng.rs
+@@ -109,6 +109,12 @@ pub struct Reply {
+ /// until the session has answered, so it must not be called from an async task.
+ pub trait SessionSender: Send + Sync {
+     fn send(&self, line: &str) -> Result<String, AppError>;
++
++    /// Like `send`, but gives up with `Ok(None)` instead of waiting if the
++    /// session is busy with another command. For work that may be skipped.
++    fn try_send(&self, line: &str) -> Result<Option<String>, AppError> {
++        self.send(line).map(Some)
++    }
+ }
+ 
+ /// The session that currently holds the BLE link, if any. Set when a BLE
+@@ -239,11 +245,17 @@ struct ProcessRunner;
+ /// whitespace, so the script is passed by bare file name and found through the
+ /// working directory.
+ pub(crate) fn ensure_script() -> io::Result<std::path::PathBuf> {
++    ensure_named_script(SCRIPT_NAME, SCRIPT)
++}
++
++/// Write `body` as `name` into the dumps directory unless it is there already,
++/// and return that directory.
++fn ensure_named_script(name: &str, body: &str) -> io::Result<std::path::PathBuf> {
+     let dir = crate::pm3::connection::get_dumps_dir();
+     std::fs::create_dir_all(&dir)?;
+-    let path = dir.join(SCRIPT_NAME);
+-    if std::fs::read_to_string(&path).ok().as_deref() != Some(SCRIPT) {
+-        std::fs::write(&path, SCRIPT)?;
++    let path = dir.join(name);
++    if std::fs::read_to_string(&path).ok().as_deref() != Some(body) {
++        std::fs::write(&path, body)?;
+     }
+     Ok(dir)
+ }
+@@ -258,54 +270,236 @@ impl ClientRunner for ProcessRunner {
+         let dir = ensure_script().map_err(|e| {
+             AppError::CommandFailed(format!("Cannot write the NG relay script: {e}"))
+         })?;
+-        let program = crate::pm3::connection::resolve_pm3_binary()
+-            .unwrap_or_else(|| std::path::PathBuf::from("proxmark3"));
+-        let mut child = Command::new(&program)
+-            .args(client_args(port, request))
+-            .current_dir(dir)
+-            .stdin(Stdio::null())
+-            .stdout(Stdio::piped())
+-            .stderr(Stdio::null())
+-            .spawn()
+-            .map_err(|e| {
+-                AppError::CommandFailed(format!("Failed to spawn {}: {e}", program.display()))
+-            })?;
+-        let mut stdout = child
+-            .stdout
+-            .take()
+-            .ok_or_else(|| AppError::CommandFailed("Client stdout unavailable".into()))?;
+-        // Read on a thread so a full pipe never blocks the client while the
+-        // deadline is watched here.
+-        let reader = std::thread::spawn(move || {
+-            let mut text = String::new();
+-            let mut bytes = Vec::new();
+-            let _ = stdout.read_to_end(&mut bytes);
+-            text.push_str(&String::from_utf8_lossy(&bytes));
+-            text
+-        });
+-        let started = Instant::now();
+-        loop {
+-            match child.try_wait() {
+-                Ok(Some(_)) => break,
+-                Ok(None) if started.elapsed() >= deadline => {
+-                    let _ = child.kill();
+-                    let _ = child.wait();
+-                    let _ = reader.join();
+-                    return Err(AppError::Timeout(format!(
+-                        "The proxmark3 client did not answer on {port} within {} s",
+-                        deadline.as_secs()
+-                    )));
+-                }
+-                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+-                Err(e) => {
+-                    return Err(AppError::CommandFailed(format!(
+-                        "Waiting for the proxmark3 client failed: {e}"
+-                    )))
+-                }
++        run_client_process(&dir, client_args(port, request), port, deadline)
++    }
++}
++
++/// Start the client with `args` in `dir`, collect what it prints, and kill it
++/// if it has not finished by `deadline`.
++fn run_client_process(
++    dir: &std::path::Path,
++    args: Vec<String>,
++    port: &str,
++    deadline: Duration,
++) -> Result<String, AppError> {
++    let program = crate::pm3::connection::resolve_pm3_binary()
++        .unwrap_or_else(|| std::path::PathBuf::from("proxmark3"));
++    let mut child = Command::new(&program)
++        .args(args)
++        .current_dir(dir)
++        .stdin(Stdio::null())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::null())
++        .spawn()
++        .map_err(|e| {
++            AppError::CommandFailed(format!("Failed to spawn {}: {e}", program.display()))
++        })?;
++    let mut stdout = child
++        .stdout
++        .take()
++        .ok_or_else(|| AppError::CommandFailed("Client stdout unavailable".into()))?;
++    // Read on a thread so a full pipe never blocks the client while the
++    // deadline is watched here.
++    let reader = std::thread::spawn(move || {
++        let mut text = String::new();
++        let mut bytes = Vec::new();
++        let _ = stdout.read_to_end(&mut bytes);
++        text.push_str(&String::from_utf8_lossy(&bytes));
++        text
++    });
++    let started = Instant::now();
++    loop {
++        match child.try_wait() {
++            Ok(Some(_)) => break,
++            Ok(None) if started.elapsed() >= deadline => {
++                let _ = child.kill();
++                let _ = child.wait();
++                let _ = reader.join();
++                return Err(AppError::Timeout(format!(
++                    "The proxmark3 client did not answer on {port} within {} s",
++                    deadline.as_secs()
++                )));
+             }
++            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
++            Err(e) => {
++                return Err(AppError::CommandFailed(format!(
++                    "Waiting for the proxmark3 client failed: {e}"
++                )))
++            }
++        }
++    }
++    Ok(reader.join().unwrap_or_default())
++}
++
++/// File name of the blink script, written into the dumps directory.
++const BLINK_SCRIPT_NAME: &str = "phos5gui-blink.lua";
++
++/// Line a successful blink prints.
++const BLINK_OK_MARKER: &str = "PM5BLINK ok";
++
++/// Line prefix of a failed blink, followed by a message.
++const BLINK_ERR_MARKER: &str = "PM5BLINK-ERR ";
++
++/// Blink script: the whole card-found blink in one client run, so that over
++/// `ble:` it costs one connect or one session command, not one per frame.
++/// `args` is `<on_ms> <off_ms> <flashes> <wait_ms>`. Every flash sends green
++/// and, whether that worked or not, the release `[0, 0, 0]` that hands the LED
++/// back to the firmware; the last frame is always the release.
++/// 376 is CMD_PM5_RGB_SET (0x0178); the status is byte 9 of the reply, see
++/// `SCRIPT`.
++const BLINK_SCRIPT: &str = r#"-- Flashes the PM5 LED green for Phos5GUI over the client's own link.
++local on, off, flashes, wait = args:match('^(%d+) (%d+) (%d+) (%d+)$')
++if not on then
++  print('PM5BLINK-ERR bad arguments')
++  return
++end
++on, off, flashes, wait = tonumber(on), tonumber(off), tonumber(flashes), tonumber(wait)
++local RGB_SET = 376
++local function set(hex)
++  local sent, send_err = core.SendCommandNG(RGB_SET, hex)
++  if not sent then return nil, tostring(send_err) end
++  local resp, wait_err = core.WaitForResponseTimeout(RGB_SET, wait)
++  if not resp then return nil, tostring(wait_err) end
++  local status = resp:byte(9)
++  if status > 127 then status = status - 256 end
++  if status ~= 0 then return nil, 'rejected with status ' .. status end
++  return true
++end
++local failure
++for i = 1, flashes do
++  local shown, shown_err = set('00ff00')
++  if shown then
++    core.console('msleep -t ' .. on)
++  else
++    failure = failure or shown_err
++  end
++  local released, release_err = set('000000')
++  if not released then failure = failure or release_err end
++  if failure then break end
++  if i < flashes then core.console('msleep -t ' .. off) end
++end
++if failure then
++  print('PM5BLINK-ERR ' .. failure)
++else
++  print('PM5BLINK ok')
++end
++"#;
++
++/// Timing of a blink.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct BlinkParams {
++    pub flashes: u32,
++    pub on: Duration,
++    pub off: Duration,
++    /// How long the client waits for the device's reply to each frame.
++    pub wait: Duration,
++}
++
++impl BlinkParams {
++    fn script_args(&self) -> String {
++        format!(
++            "{} {} {} {}",
++            self.on.as_millis(),
++            self.off.as_millis(),
++            self.flashes,
++            self.wait.as_millis()
++        )
++    }
++
++    /// Longest a blink can take once the link is up: every flash waits for
++    /// two replies and shows the colour, with the pauses between flashes.
++    fn run_time(&self) -> Duration {
++        (self.on + self.off + self.wait * 2) * self.flashes
++    }
++}
++
++/// The client command that runs the blink inside a session.
++pub fn blink_session_command(params: &BlinkParams) -> String {
++    format!("script run {BLINK_SCRIPT_NAME} {}", params.script_args())
++}
++
++/// Arguments of the one-shot client that runs the blink: `--incognito` first,
++/// like `client_args`, so the blink leaves no history or log file.
++pub fn blink_client_args(port: &str, params: &BlinkParams) -> Vec<String> {
++    vec![
++        "--incognito".into(),
++        "-p".into(),
++        transport::client_port(port),
++        "-f".into(),
++        "-l".into(),
++        BLINK_SCRIPT_NAME.into(),
++        "--".into(),
++        params.on.as_millis().to_string(),
++        params.off.as_millis().to_string(),
++        params.flashes.to_string(),
++        params.wait.as_millis().to_string(),
++    ]
++}
++
++/// What the blink script printed: `Ok` for its success line, the message of
++/// its failure line as an error.
++pub fn parse_blink_reply(output: &str) -> Result<(), AppError> {
++    for line in output.lines().map(str::trim) {
++        if line == BLINK_OK_MARKER {
++            return Ok(());
++        }
++        if let Some(message) = line.strip_prefix(BLINK_ERR_MARKER) {
++            return Err(AppError::CommandFailed(format!("Blink failed: {message}")));
+         }
+-        Ok(reader.join().unwrap_or_default())
+     }
++    Err(AppError::CommandFailed(
++        "The client printed no blink result".into(),
++    ))
++}
++
++fn busy() -> AppError {
++    AppError::CommandFailed("the BLE link is busy, no blink".into())
++}
++
++/// Blink over `port` (a `ble:` one). Never waits for the link: if another
++/// exchange or a session command is running, it gives up with an error and the
++/// caller skips the blink. Through the session that holds the link, the blink
++/// is one script run; with no session, one client is started for the whole
++/// blink (one connect, not one per frame).
++pub fn blink(port: &str, params: &BlinkParams) -> Result<(), AppError> {
++    let dir = ensure_named_script(BLINK_SCRIPT_NAME, BLINK_SCRIPT).map_err(|e| {
++        AppError::CommandFailed(format!("Cannot write the blink script: {e}"))
++    })?;
++    blink_with(port, params, session_sender(), |port, params| {
++        run_client_process(
++            &dir,
++            blink_client_args(port, params),
++            port,
++            CONNECT_ALLOWANCE + params.run_time(),
++        )
++    })
++}
++
++fn blink_with(
++    port: &str,
++    params: &BlinkParams,
++    session: Option<Arc<dyn SessionSender>>,
++    one_shot: impl FnOnce(&str, &BlinkParams) -> Result<String, AppError>,
++) -> Result<(), AppError> {
++    if !transport::is_ble_port(port) {
++        return Err(AppError::CommandFailed(format!("Not a BLE port: {port}")));
++    }
++    let _one_exchange = match EXCHANGE_LOCK.try_lock() {
++        Ok(guard) => guard,
++        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
++        Err(std::sync::TryLockError::WouldBlock) => return Err(busy()),
++    };
++    let output = match session {
++        // The session holds the link: a second client could not connect.
++        Some(session) => session
++            .try_send(&blink_session_command(params))?
++            .ok_or_else(busy)?,
++        None => {
++            transport::require_ble_link_free(port)?;
++            one_shot(port, params)?
++        }
++    };
++    parse_blink_reply(&output)
+ }
+ 
+ /// Only one relayed exchange (one client process) at a time in the whole app,
+@@ -727,6 +921,135 @@ mod tests {
+         assert_eq!(empty, "script run phos5gui-ng.lua 1 - 5");
+     }
+ 
++    fn blink_params() -> BlinkParams {
++        BlinkParams {
++            flashes: 3,
++            on: Duration::from_millis(200),
++            off: Duration::from_millis(150),
++            wait: Duration::from_millis(2000),
++        }
++    }
++
++    #[test]
++    fn blink_arguments_pass_timing_and_stay_incognito() {
++        let args = blink_client_args("ble:Proxmark5", &blink_params());
++        assert_eq!(
++            args,
++            [
++                "--incognito", "-p", "ble:Proxmark5", "-f", "-l", "phos5gui-blink.lua", "--",
++                "200", "150", "3", "2000"
++            ]
++        );
++        let incognito = args.iter().position(|a| a == "--incognito").unwrap();
++        let f = args.iter().position(|a| a == "-f").unwrap();
++        assert!(incognito < f, "with -f first the client still creates a log file");
++        assert_eq!(
++            blink_session_command(&blink_params()),
++            "script run phos5gui-blink.lua 200 150 3 2000"
++        );
++    }
++
++    #[test]
++    fn blink_reply_parsing() {
++        assert!(parse_blink_reply("[+] executing lua\nPM5BLINK ok\r\n").is_ok());
++        let err = parse_blink_reply("PM5BLINK-ERR rejected with status -1").unwrap_err();
++        assert!(err.to_string().contains("rejected with status -1"));
++        assert!(parse_blink_reply("nothing useful").is_err());
++        assert!(parse_blink_reply("").is_err());
++    }
++
++    #[test]
++    fn blink_script_always_releases_the_led() {
++        assert!(BLINK_SCRIPT.contains(&format!("'{}", BLINK_OK_MARKER.replace(" ok", ""))));
++        assert!(BLINK_SCRIPT.contains(BLINK_ERR_MARKER.trim_end()));
++        // 0x0178 = 376 is CMD_PM5_RGB_SET.
++        assert!(BLINK_SCRIPT.contains("local RGB_SET = 376"));
++        // The release is sent in every pass, after the green frame, whether
++        // that worked or not: it sits at the loop's own indentation, not
++        // inside the `if shown then` branch.
++        let released = BLINK_SCRIPT
++            .lines()
++            .find(|l| l.contains("local released"))
++            .unwrap();
++        assert!(released.starts_with("  local released"), "{released}");
++        let lines: Vec<&str> = BLINK_SCRIPT.lines().collect();
++        let shown = lines.iter().position(|l| l.contains("local shown")).unwrap();
++        let rel = lines.iter().position(|l| l.contains("local released")).unwrap();
++        assert!(lines[shown..rel].contains(&"  end"), "the if branch ends before the release");
++    }
++
++    #[test]
++    fn a_blink_goes_through_the_session_when_it_holds_the_link() {
++        let _serial = serial();
++        let session = fake_session(|_| Ok("PM5BLINK ok".into()));
++        let ran_one_shot = std::cell::Cell::new(false);
++        blink_with("ble:Proxmark5", &blink_params(), Some(session.clone()), |_, _| {
++            ran_one_shot.set(true);
++            Ok(String::new())
++        })
++        .unwrap();
++        assert!(!ran_one_shot.get(), "a second client could not connect");
++        assert_eq!(
++            session.sent.lock().unwrap().as_slice(),
++            ["script run phos5gui-blink.lua 200 150 3 2000"]
++        );
++    }
++
++    #[test]
++    fn a_busy_session_means_no_blink() {
++        let _serial = serial();
++        struct Busy;
++        impl SessionSender for Busy {
++            fn send(&self, _line: &str) -> Result<String, AppError> {
++                panic!("a blink must not wait for the session");
++            }
++            fn try_send(&self, _line: &str) -> Result<Option<String>, AppError> {
++                Ok(None)
++            }
++        }
++        let err = blink_with("ble:Proxmark5", &blink_params(), Some(Arc::new(Busy)), |_, _| {
++            panic!("no client while a session holds the link")
++        })
++        .unwrap_err();
++        assert!(err.to_string().contains("busy"));
++    }
++
++    #[test]
++    fn a_blink_waits_for_no_running_exchange() {
++        let _serial = serial();
++        let running = EXCHANGE_LOCK.lock().unwrap();
++        let err = blink_with("ble:Proxmark5", &blink_params(), None, |_, _| {
++            panic!("no second client while one is running")
++        })
++        .unwrap_err();
++        drop(running);
++        assert!(err.to_string().contains("busy"));
++    }
++
++    #[test]
++    fn without_a_session_one_client_runs_the_whole_blink() {
++        let _serial = serial();
++        let calls = std::cell::Cell::new(0);
++        blink_with("ble:Proxmark5", &blink_params(), None, |port, params| {
++            calls.set(calls.get() + 1);
++            assert_eq!(port, "ble:Proxmark5");
++            assert_eq!(params.flashes, 3);
++            Ok("PM5BLINK ok".into())
++        })
++        .unwrap();
++        assert_eq!(calls.get(), 1);
++        // A failure the script reports is returned.
++        assert!(blink_with("ble:Proxmark5", &blink_params(), None, |_, _| {
++            Ok("PM5BLINK-ERR no NG reply".into())
++        })
++        .is_err());
++    }
++
++    #[test]
++    fn only_ble_ports_are_blinked_over_the_client() {
++        assert!(blink_with("/dev/ttyACM0", &blink_params(), None, |_, _| Ok(String::new())).is_err());
++    }
++
+     #[test]
+     fn only_ble_ports_are_accepted() {
+         let probe = Probe::new();
