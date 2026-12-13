@@ -1,16 +1,16 @@
 diff --git a/src-tauri/src/commands/pm5.rs b/src-tauri/src/commands/pm5.rs
-index b2ddeb6..487eb3f 100644
+index d195985..e763962 100644
 --- a/src-tauri/src/commands/pm5.rs
 +++ b/src-tauri/src/commands/pm5.rs
-@@ -6,6 +6,7 @@ use crate::pm5::fpga::{parse_fpga_status, FpgaStatus};
- use crate::pm5::hardware::{parse_antenna_status, parse_factory_info, AntennaStatus, FactoryInfo};
- use crate::pm5::rgb_power::{parse_power_status, parse_rgb_status, PowerStatus, RgbStatus};
+@@ -6,6 +6,7 @@ use crate::pm5::fpga::FpgaStatus;
+ use crate::pm5::hardware::{parse_factory_info, AntennaStatus, FactoryInfo};
+ use crate::pm5::rgb_power::{PowerStatus, RgbStatus};
  use crate::pm5::update_pipeline::{self, UpdateCheckResult};
 +use crate::pm5::wifi::{self, LinkKind, WifiReport};
  use crate::probe::ng_protocol;
  use tauri::{AppHandle, State};
  
-@@ -217,3 +218,59 @@ pub async fn pm5_session_stop(state: State<'_, ManagedPm5Session>) -> Result<(),
+@@ -182,3 +183,59 @@ pub async fn pm5_session_stop(state: State<'_, ManagedPm5Session>) -> Result<(),
      state.stop().await;
      Ok(())
  }
@@ -71,10 +71,10 @@ index b2ddeb6..487eb3f 100644
 +    }
 +}
 diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
-index 33fc1e0..c65c2b3 100644
+index b616879..9dbe698 100644
 --- a/src-tauri/src/lib.rs
 +++ b/src-tauri/src/lib.rs
-@@ -142,6 +142,11 @@ pub fn run() {
+@@ -178,6 +178,11 @@ pub fn run() {
              commands::pm5::pm5_session_start,
              commands::pm5::pm5_session_send,
              commands::pm5::pm5_session_stop,
@@ -87,10 +87,10 @@ index 33fc1e0..c65c2b3 100644
              commands::erase::wipe_chip,
              commands::saved::save_card,
 diff --git a/src-tauri/src/logging.rs b/src-tauri/src/logging.rs
-index e402c47..bc39c9f 100644
+index 29a54d8..2fbb16b 100644
 --- a/src-tauri/src/logging.rs
 +++ b/src-tauri/src/logging.rs
-@@ -211,8 +211,23 @@ pub fn session_log_path() -> Option<PathBuf> {
+@@ -265,8 +265,23 @@ pub fn session_log_path() -> Option<PathBuf> {
  }
  
  /// Append text to the session log. Never panics, never blocks for long.
@@ -115,7 +115,7 @@ index e402c47..bc39c9f 100644
  }
  
  fn write_raw(text: &str) {
-@@ -350,6 +365,44 @@ pub fn get_session_log_path() -> Option<String> {
+@@ -404,6 +419,44 @@ pub fn get_session_log_path() -> Option<String> {
  mod tests {
      use super::*;
  
@@ -161,7 +161,7 @@ index e402c47..bc39c9f 100644
      fn session_log_is_created_and_written() {
          let dir = std::env::temp_dir().join("phosphor-logger-test");
 diff --git a/src-tauri/src/pm3/connection.rs b/src-tauri/src/pm3/connection.rs
-index 6ff6f62..85f5cff 100644
+index 2292faa..8c7bc22 100644
 --- a/src-tauri/src/pm3/connection.rs
 +++ b/src-tauri/src/pm3/connection.rs
 @@ -30,6 +30,9 @@ pub struct Pm3OutputPayload {
@@ -756,19 +756,10 @@ index 0000000..70051de
 +    }
 +}
 diff --git a/src-tauri/src/probe/transport.rs b/src-tauri/src/probe/transport.rs
-index b91feff..67c9961 100644
+index e839b2c..47884b5 100644
 --- a/src-tauri/src/probe/transport.rs
 +++ b/src-tauri/src/probe/transport.rs
-@@ -15,7 +15,7 @@ use std::io::{Read, Write};
- use std::net::{TcpStream, ToSocketAddrs};
- use std::path::PathBuf;
- use std::sync::atomic::{AtomicBool, Ordering};
--use std::sync::LazyLock;
-+use std::sync::{LazyLock, Mutex};
- use std::time::Duration;
- 
- use regex::Regex;
-@@ -277,7 +277,40 @@ pub fn configured_tcp_ports() -> Vec<String> {
+@@ -294,7 +294,40 @@ pub fn configured_tcp_ports() -> Vec<String> {
          std::env::var("HOME").ok().as_deref(),
      )
      .and_then(|path| std::fs::read_to_string(path).ok());
@@ -810,7 +801,7 @@ index b91feff..67c9961 100644
  }
  
  /// Quick check whether a `tcp:` endpoint accepts connections at all. Other
-@@ -382,6 +415,20 @@ mod tests {
+@@ -454,6 +487,20 @@ mod tests {
      use super::*;
      use std::net::TcpListener;
  

@@ -2,17 +2,17 @@
 
 [Phos5GUI](https://github.com/Dysonian-Lab/Phos5GUI) (Phosphor) for Nix: the Proxmark5 desktop GUI for identifying, emulating and cloning LF/HF cards, built from source with Tauri.
 
-Upstream ships only a Windows build, with a patched `proxmark3.exe`, its DLLs and prebuilt firmware in the repository. This flake uses none of that. The GUI drives `proxmark3` from [nix-proxmark5](https://github.com/tioan/nix-proxmark5)'s `proxmark3-pm5`, and the firmware it offers to flash is built from the same proxmark3 commit, once per PM5 variant (standard and BWM). Client and firmware always match.
+Upstream ships only a Windows build, with a patched `proxmark3.exe`, its DLLs and prebuilt firmware in the repository. This flake uses none of that. The GUI drives `proxmark3` from [nix-proxmark5](https://github.com/tioan/nix-proxmark5)'s `proxmark3-pm5`, and the firmware it offers to flash is built from the same proxmark3 commit, for the PM5 variants you choose (standard and BWM by default). Client and firmware always match.
 
 | Output | What it is |
 |---|---|
-| `packages.<system>.phos5gui` | `phosphor`, the GUI, with `proxmark3-pm5` on its PATH and matching firmware for both variants |
+| `packages.<system>.phos5gui` | `phosphor`, the GUI, with `proxmark3-pm5` and matching firmware (see [Firmware](#firmware)) |
 | `packages.<system>.default` | `phos5gui` |
 | `apps.<system>.default` | starts the GUI |
 | `overlays.default` | `pkgs.phos5gui` and `pkgs.proxmark3-pm5`, built against your nixpkgs |
 | `nixosModules.default` | `programs.phos5gui`: the GUI, the proxmark3 udev rules and group `dialout` for the users you name |
 
-Systems: `x86_64-linux`, `aarch64-linux`, `aarch64-darwin`. Tested on x86_64-linux and aarch64-darwin: it builds, `nix flake check` passes and the GUI window comes up (without a PM5 attached). aarch64-linux evaluates but has not been built yet.
+Systems: `x86_64-linux`, `aarch64-linux`, `aarch64-darwin`. Tested on aarch64-darwin with a PM5 (BWM): the app finds it from Finder and from `phosphor`. On x86_64-linux the package builds, `nix flake check` passes and the client talks to a PM5 on `/dev/ttyACM0`; the GUI's own device detection has not been tried on a Linux desktop yet. aarch64-linux evaluates but has not been built.
 
 ## Use
 
@@ -31,6 +31,7 @@ imports = [ inputs.phos5gui.nixosModules.default ];
 programs.phos5gui = {
   enable = true;
   users = [ "alice" ];   # added to group dialout for /dev/ttyACM*
+  # firmwareVariants = [ "bwm" ];   # see Firmware
 };
 ```
 
@@ -46,22 +47,45 @@ If you already use nix-proxmark5, let both share one client: `inputs.phos5gui.in
 
 - Logs: `$XDG_STATE_HOME/phos5gui/logs` (`~/.local/state/phos5gui/logs`), override with `PHOSPHOR_LOG_DIR`.
 - Dumps: `$XDG_STATE_HOME/phos5gui/dumps`, override with `PHOSPHOR_DUMPS_DIR`.
-- Card history (SQLite): `~/.local/share/com.phosphor.app` on Linux, `~/Library/Application Support/com.phosphor.app` on macOS.
+- Card history (SQLite): `$XDG_DATA_HOME/phos5gui` (`~/.local/share/phos5gui`), on macOS too. A database from an earlier version in `~/Library/Application Support/com.phosphor.app` or `~/.local/share/com.phosphor.app` is moved over once, and the old directory is removed if nothing else is left in it.
 
-On macOS, start the GUI with `phosphor` (or `nix run`), not by double-clicking the `.app`: only the wrapper sets the PATH to the client and the firmware location.
+`XDG_STATE_HOME` and `XDG_DATA_HOME` count only when they are absolute paths; otherwise the defaults above apply, as the XDG Base Directory spec says.
+
+One exception is forced by the OS: on macOS the system WebView (WKWebView) keeps its own data in `~/Library/WebKit/com.phosphor.app` and `~/Library/Caches/com.phosphor.app`. WebKit on macOS can't be pointed at another directory. On Linux WebKitGTK already uses `$XDG_DATA_HOME` and `$XDG_CACHE_HOME`.
+
+On macOS the `.app` works from Finder and Spotlight as well as through `phosphor`: the client is linked into its `Contents/MacOS`.
 
 ## Firmware
+
+`firmwareVariants` chooses which PM5 firmware the GUI offers to flash: `[ "standard" "bwm" ]` (default), one of them, or `[ ]` for none. `"bwm"` comes with `proxmark3-pm5` at no cost; `"standard"` is a second full proxmark3 build, once per proxmark3 or nixpkgs change. Without a variant the GUI reports the firmware as missing when you try to flash it.
+
+```nix
+phos5gui.override { firmwareVariants = [ "bwm" ]; }
+# or, with the module
+programs.phos5gui.firmwareVariants = [ "bwm" ];
+```
 
 The GUI expects a PM5 with `CAPABILITIES_VERSION` 13 (`hw version`). If the PM5 still runs firmware from another build, such as upstream's Windows release, flash the matching firmware first, from the GUI or with nix-proxmark5's `pm3-flash-bootrom` and `pm3-flash-fullimage`.
 
 ## Changes to upstream
 
-`pkgs/phos5gui-unix.patch`, needed because upstream only builds for Windows:
+`pkgs/phos5gui-unix.patch`, needed because upstream only builds and runs on Windows (to be offered upstream):
 
 - fixes a use-after-move in the non-Windows path that spawns `proxmark3` (upstream does not compile on Linux or macOS without it);
-- adds `PHOSPHOR_DUMPS_DIR`, since upstream writes dumps next to its executable, which is read-only in the Nix store.
+- accepts macOS's `/dev/cu.usbmodem*` ports: detection picks them, and every command was then refused as "Invalid port";
+- puts the executable's directory first on PATH, so a `.app` started from Finder finds the client next to it;
+- finds the firmware in a macOS `.app`'s `Contents/Resources`;
+- always writes logs and dumps to `$XDG_STATE_HOME/phos5gui`, never next to the executable (Home Manager copies the `.app` writable into `~/Applications`), adds `PHOSPHOR_DUMPS_DIR`, and creates the log directory;
+- names `proxmark3`, not `proxmark3.exe`, in the log header;
+- keeps the card history in `$XDG_DATA_HOME/phos5gui` and moves an existing one over;
+- ignores empty or relative `XDG_*` values;
+- sends the direct serial NG frames with the CRC the firmware expects (CRC-14443-A, high byte first), so the capabilities probe works and the yellow "Could not verify device capabilities version" banner goes away;
+- reads the version status in the shape the backend sends it and treats identical version strings as a match (no false flash prompt);
+- shows the PM5 tabs for a device the client reports as "Proxmark5";
+- PM5 panels use the firmware's real commands and structs: BWM battery (`bwm_battery_info_t`), CEP (`cep_status_t`), factory info (`CMD_EEPROM_FACTORY_INFO_READ`), RGB colour (`CMD_PM5_RGB_SET`). FPGA status, RGB read-back, power rails and antenna telemetry have no firmware command; their panels say so and send nothing. Upstream used opcodes there that belong to other firmware commands (for example `CMD_FPGA_BITSTREAM_CONFIG_START`, `CMD_PM5_POWERSAVE`, `CMD_ANT_CONTROL_WRITE`);
+- the PM5 provisioning flow writes the FPGA image with the client (`pm5 fpga upgrade -f fpga_pm5`, or `hw fpga config` on older clients) and checks it with `hw version`, instead of sending the whole image in one frame.
 
-`pkgs/phos5gui-tcp-transport.patch`, to reach a PM5 BWM over Wi-Fi (not yet tested on hardware):
+`pkgs/phos5gui-tcp-transport.patch`, to reach a PM5 BWM over Wi-Fi (tested on a PM5 with BWM from macOS, 2026-12-12):
 
 - accepts `tcp:<host>:<port>` as a port, next to the USB serial ports, for the `proxmark3` client and for the GUI's own NG queries;
 - adds `tcp:` ports to the ones device detection tries, first in line, from `PHOSPHOR_TCP_PORTS` and from the file `$XDG_CONFIG_HOME/phos5gui/tcp-ports` (else `~/.config/phos5gui/tcp-ports`). Both take commas or whitespace as separators, the file also allows `#` comments, and both are merged. The file is for starts from Finder or Spotlight, which have no wrapper and no environment. macOS uses `~/.config` too, not `~/Library/Application Support`, so one path works everywhere and no extra crate is needed. As the XDG spec requires, an empty or relative `XDG_CONFIG_HOME` counts as unset; a relative `HOME` means no file is read, so the working directory never decides where it is looked up. The GUI has no field to type a port: its connect step only offers what detection found, so one of these two sources is required. Example:
@@ -71,11 +95,11 @@ The GUI expects a PM5 with `CAPABILITIES_VERSION` 13 (`hw version`). If the PM5 
   echo 'tcp:192.168.1.77:18888' > ~/.config/phos5gui/tcp-ports
   ```
 
-- skips a `tcp:` candidate that does not accept a connection within 1.5 s, so a switched-off BWM costs one short wait per scan instead of the full tripled detect timeout (about 9 s);
+- skips a `tcp:` candidate that does not accept a connection within 1.5 s, so a switched-off BWM costs one short wait per scan instead of the full tripled detect timeout (about 9 s); a host name such as `Proxmark5.local` gets up to 6 s more for the lookup, because macOS took 4-5 s to resolve the BWM's mDNS name. The GUI keeps a resolved address for 60 s (and looks it up again after a failed connection), so the panels' polls are not slowed down; every `proxmark3` call still resolves the name itself, so an IP address is faster where it is fixed;
 - timeouts are three times longer on `tcp:` links;
 - firmware, bootrom and FPGA flashing is refused unless the PM5 is connected over USB.
 
-Port 18888 is the default of `pm5 bwm wifi on --port` (`hw bwm wifi --port` in clients before the rename): the client sends it to the BWM as the TCP listen port. In `client/src/cmdbwm.c` of proxmark3 `df01f8a`, the revision nix-proxmark5 v0.2.0 pins, the option reads "TCP / UDP server listen port (default 18888)". The docs name the same default (`doc/md/PM5_Start_Here/PM5-BWM-USAGE.md`). The BWM firmware ships as a binary and nothing here has been measured on a device, so treat it as documented, not confirmed on hardware. If the BWM was set up with another `--port`, use that one in `tcp-ports`.
+Port 18888 is the default of `pm5 bwm wifi on --port` (`hw bwm wifi --port` in clients before the rename): the client sends it to the BWM as the TCP listen port. In `client/src/cmdbwm.c` of proxmark3 `df01f8a`, the revision nix-proxmark5 v0.2.0 pins, the option reads "TCP / UDP server listen port (default 18888)". The docs name the same default (`doc/md/PM5_Start_Here/PM5-BWM-USAGE.md`). A PM5 with BWM answered on 18888 in a test on 2026-12-12. If the BWM was set up with another `--port`, use that one in `tcp-ports`.
 
 `pkgs/phos5gui-ble.patch`, to reach a PM5 BWM over Bluetooth LE without a bridge (not yet tested on hardware). It applies on top of the tcp-transport patch, adds no crates and so leaves `cargoHash` alone. It needs the `proxmark3` client of nix-proxmark5 v0.2.0, which opens `ble:` ports itself (CoreBluetooth on macOS, BlueZ on Linux); this flake takes that input from the tag `v0.2.0`.
 - accepts `ble:<name|UUID>` as a port, for example `ble:Proxmark5` (the BWM's default name) or the peripheral UUID that `proxmark3 --list` prints on macOS. Names and UUIDs may use letters, digits, `.`, `_` and `-`, up to 64 characters. The port is handed to the spawned client as `-p ble:...`, for single commands and for the persistent session;
@@ -95,7 +119,8 @@ Not verified: BLE on hardware, the relay script against a real client (the Lua b
 - the password is never stored or logged. It lives in the dialog's state until it has been sent, and `--pwd <value>` is blanked in the session log, the terminal panel and error messages. SSID and password are quoted with the one quote kind they do not contain. Values with `;`, control characters, both quote kinds, or `~` as a path (`~`, `~/...`, which the client expands to the home directory) are refused with a message that does not repeat the value;
 - the SSID is limited to 32 bytes and the password to 63, as in 802.11 and the client's buffers; an empty password means an open network.
 Not verified: the dialog in a running GUI, the commands against a real BWM and whether the Wi-Fi configuration survives a power cycle.
-`tauri.conf.json` is changed at build time: no Windows sidecar and DLLs, only the firmware tree and the capabilities manifest as resources.
+
+`tauri.conf.json` is changed at build time: no Windows sidecar and DLLs, only the chosen firmware and the capabilities manifest as resources. The FPGA image comes from the client's own resources.
 
 ## Updating
 
