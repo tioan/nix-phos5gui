@@ -1,0 +1,152 @@
+diff --git a/src-tauri/src/pm3/connection.rs b/src-tauri/src/pm3/connection.rs
+index 76bbd7f..35143e2 100644
+--- a/src-tauri/src/pm3/connection.rs
++++ b/src-tauri/src/pm3/connection.rs
+@@ -1935,7 +1935,11 @@ fn build_port_candidates() -> Vec<String> {
+     // PHOSPHOR_TCP_PORTS are only a fallback: a PM5 that answers on USB is
+     // faster and needs no mDNS lookup, so `tcp:` ones come after the USB
+     // ports and `ble:` ones last.
+-    order_candidates(scored, transport::configured_tcp_ports())
++    // `--port` on the command line goes first of all.
++    transport::prefer_cli_ports(
++        &transport::cli_ports(),
++        order_candidates(scored, transport::configured_tcp_ports()),
++    )
+ }
+ 
+ /// Detection order: serial ports by score, then `tcp:`, then `ble:` ports.
+diff --git a/src-tauri/src/probe/transport.rs b/src-tauri/src/probe/transport.rs
+index 47884b5..0401923 100644
+--- a/src-tauri/src/probe/transport.rs
++++ b/src-tauri/src/probe/transport.rs
+@@ -305,6 +305,66 @@ pub fn configured_tcp_ports() -> Vec<String> {
+     ports
+ }
+ 
++/// Command-line flag naming a device port, repeatable: `--port <port>` or
++/// `--port=<port>`.
++pub const PORT_FLAG: &str = "--port";
++
++/// Split the command line into valid and invalid `--port` values. The first
++/// element of `args` is the program name and is skipped. Valid ports keep their
++/// order, a repeated endpoint counts once (same key as the per-port lock).
++/// A flag without a value counts as an invalid empty value.
++pub fn parse_port_args<I, S>(args: I) -> (Vec<String>, Vec<String>)
++where
++    I: IntoIterator<Item = S>,
++    S: AsRef<str>,
++{
++    let mut valid: Vec<String> = Vec::new();
++    let mut invalid = Vec::new();
++    let mut args = args.into_iter().skip(1);
++    while let Some(arg) = args.next() {
++        let arg = arg.as_ref();
++        let value = if arg == PORT_FLAG {
++            args.next().map(|v| v.as_ref().to_string()).unwrap_or_default()
++        } else if let Some(v) = arg.strip_prefix("--port=") {
++            v.to_string()
++        } else {
++            continue;
++        };
++        if !is_valid_port(&value) {
++            invalid.push(value);
++        } else if !valid.iter().any(|p| lock_key(p) == lock_key(&value)) {
++            valid.push(value);
++        }
++    }
++    (valid, invalid)
++}
++
++/// Ports named with `--port` on this process's command line, read once.
++/// Invalid values are reported on stderr and ignored.
++pub fn cli_ports() -> Vec<String> {
++    static CLI_PORTS: LazyLock<Vec<String>> = LazyLock::new(|| {
++        let (valid, invalid) = parse_port_args(std::env::args());
++        for value in invalid {
++            eprintln!("phosphor: ignoring invalid --port value {value:?}");
++        }
++        valid
++    });
++    CLI_PORTS.clone()
++}
++
++/// Put the `--port` ports ahead of every other detection candidate: naming a
++/// port on the command line is the most explicit choice there is. A candidate
++/// that repeats one of them is dropped from its later place.
++pub fn prefer_cli_ports(cli: &[String], candidates: Vec<String>) -> Vec<String> {
++    let mut out: Vec<String> = cli.to_vec();
++    for port in candidates {
++        if !out.iter().any(|p| lock_key(p) == lock_key(&port)) {
++            out.push(port);
++        }
++    }
++    out
++}
++
+ /// `tcp:` ports added while the GUI runs. Memory only: a config file is the
+ /// user's to edit, and the BWM's IP can change with the next DHCP lease.
+ static SESSION_TCP_PORTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+@@ -501,6 +561,63 @@ mod tests {
+         assert!(!listed.iter().any(|p| p.contains("not a host")));
+     }
+ 
++    #[test]
++    fn port_flag_accepts_both_spellings_in_order_and_repeated() {
++        let (valid, invalid) = parse_port_args([
++            "phosphor",
++            "--port",
++            "tcp:Proxmark5.local:18888",
++            "--port=/dev/cu.usbmodem1101",
++            "--other",
++            "--port",
++            "ble:Proxmark5",
++        ]);
++        assert_eq!(
++            valid,
++            ["tcp:Proxmark5.local:18888", "/dev/cu.usbmodem1101", "ble:Proxmark5"]
++        );
++        assert!(invalid.is_empty());
++    }
++
++    #[test]
++    fn port_flag_reports_invalid_values_and_ignores_them() {
++        let (valid, invalid) =
++            parse_port_args(["phosphor", "--port", "/etc/passwd", "--port=tcp:x:0", "--port"]);
++        assert!(valid.is_empty());
++        assert_eq!(invalid, ["/etc/passwd", "tcp:x:0", ""]);
++    }
++
++    #[test]
++    fn port_flag_skips_program_name_and_keeps_one_per_endpoint() {
++        // The first element is the program name, even if it looks like a flag.
++        let (valid, invalid) = parse_port_args(["--port", "/dev/ttyACM0"]);
++        assert!(valid.is_empty() && invalid.is_empty());
++        let (valid, _) = parse_port_args([
++            "phosphor",
++            "--port",
++            "tcp:PM5.local:18888",
++            "--port",
++            "tcp:pm5.LOCAL:18888",
++        ]);
++        assert_eq!(valid, ["tcp:PM5.local:18888"]);
++    }
++
++    #[test]
++    fn cli_ports_come_before_everything_and_are_not_repeated() {
++        let cli = vec!["tcp:Proxmark5.local:18888".to_string()];
++        let rest = vec![
++            "/dev/cu.usbmodem1101".to_string(),
++            "tcp:proxmark5.LOCAL:18888".to_string(),
++            "ble:Proxmark5".to_string(),
++        ];
++        assert_eq!(
++            prefer_cli_ports(&cli, rest.clone()),
++            ["tcp:Proxmark5.local:18888", "/dev/cu.usbmodem1101", "ble:Proxmark5"]
++        );
++        // Without --port the order is unchanged.
++        assert_eq!(prefer_cli_ports(&[], rest.clone()), rest);
++    }
++
+     #[test]
+     fn serial_ports_keep_working() {
+         for p in [

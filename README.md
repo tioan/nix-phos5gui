@@ -154,6 +154,12 @@ Not verified: the dialog in a running GUI and the commands against a real BWM.
   echo on > ~/.config/phos5gui/card-blink
   ```
 
+`pkgs/phos5gui-port-flag.patch`, the device port on the command line (on top of the card-blink patch):
+
+- `phosphor --port <port>` (or `--port=<port>`, repeatable) names a device port: `--port tcp:Proxmark5.local:18888`, `--port ble:Proxmark5` or `--port /dev/cu.usbmodem…`. It works through the wrapper and with `open -a "Phosphor 2.2 GUI" --args --port …`;
+- values are checked like every port (`transport::is_valid_port`); invalid ones are reported on stderr and ignored;
+- order of detection candidates: `--port` first, then USB ports, then `tcp:` ports from `PHOSPHOR_TCP_PORTS` and the `tcp-ports` file, then `ble:` ports. A `--port` value that is also listed elsewhere is tried once, at its place as a `--port`. `--port` goes before USB on purpose: it is the most explicit choice there is, and the USB-before-wireless rule still holds for the configured ports.
+
 `tauri.conf.json` is changed at build time: no Windows sidecar and DLLs, only the chosen firmware and the capabilities manifest as resources. The FPGA image comes from the client's own resources.
 
 ## Updating
