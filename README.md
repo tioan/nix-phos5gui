@@ -197,6 +197,13 @@ Not verified: the dialog in a running GUI and the commands against a real BWM.
 - the blink never waits for the link: if the BLE lock is taken, an exchange is running or the session is busy, it is skipped and the reason goes to the session log, with the time a blink took ("Card blink on ble:… took N ms"). A scan right after a blink waits for the port lock like for any client, it does not fail as busy;
 - how long the one-shot blink takes without a session is not measured yet (it costs one BLE connect); the log line above is there to measure it.
 
+`pkgs/phos5gui-scan-dedupe.patch`, fewer round trips on connect and scan (on top of the card-blink-ble patch, last in the chain):
+
+- a scan of a MIFARE Classic card runs `hf 14a info` once. The scan's first step already has the output; the Classic enrichment reads the PRNG quality from it instead of running the command again. A quick scan, which finds the card with `hf search`, still runs it once, since it has no earlier output. The scan then runs `hf mf info` as before;
+- the capabilities probe (`CMD_PING`, `CMD_CAPABILITIES`) runs once per connection. On connect both `check_firmware_version` (wizard) and `evaluate_version_match` (version mediation) asked for it, so the device answered twice: four BLE connects instead of two, and "Layer 1 probe succeeded" twice in the log. The second caller now waits for the first and takes its answer. The answer is kept for 60 s per port and cleared earlier by a new device detection and by firmware flashing, so a flash never leaves the old firmware's answer behind. A failed probe is not kept. After `hw version` the connect still costs one more BLE connect, as before.
+
+Not verified on hardware (Claude does the hardware test on gusto): the saved time over Wi-Fi and BLE, and the log of a real connect.
+
 `tauri.conf.json` is changed at build time: no Windows sidecar and DLLs, only the chosen firmware and the capabilities manifest as resources. The FPGA image comes from the client's own resources.
 
 ## Updating

@@ -1,0 +1,480 @@
+diff --git a/src-tauri/src/commands/device.rs b/src-tauri/src/commands/device.rs
+index 9dd8821..305d7d4 100644
+--- a/src-tauri/src/commands/device.rs
++++ b/src-tauri/src/commands/device.rs
+@@ -36,6 +36,8 @@ pub async fn detect_device(
+ 
+     match connection::detect_device(&app).await {
+         Ok((port, model, firmware)) => {
++            // A new connection: ask the device for its capabilities again.
++            connection::invalidate_probe_cache(&port);
+             // Record the device identity once per connection. This is the single
+             // most valuable line in the whole log: "which build, which device,
+             // which firmware" is otherwise unanswerable from a bug report, and
+diff --git a/src-tauri/src/commands/firmware.rs b/src-tauri/src/commands/firmware.rs
+index 7387b11..e33cd6b 100644
+--- a/src-tauri/src/commands/firmware.rs
++++ b/src-tauri/src/commands/firmware.rs
+@@ -138,6 +138,8 @@ pub async fn flash_pm5_firmware(
+     if !PORT_RE.is_match(&port) {
+         return Err(format!("Invalid port: {}", port));
+     }
++    // The firmware changes: the kept capabilities probe is stale from here on.
++    let _probe_cache = connection::ProbeCacheGuard::new(&port);
+ 
+     let variant = variant.to_lowercase();
+     if variant != "standard" && variant != "bwm" {
+@@ -362,6 +364,8 @@ pub async fn flash_firmware(
+     if !PORT_RE.is_match(&port) {
+         return Err(AppError::CommandFailed(format!("Invalid port: {}", port)));
+     }
++    // The firmware is about to change: the kept capabilities probe is stale.
++    connection::invalidate_probe_cache(&port);
+ 
+     // Validate hardware variant (prevent path traversal)
+     if !VALID_VARIANTS.contains(&hardware_variant.as_str()) {
+diff --git a/src-tauri/src/commands/pm5.rs b/src-tauri/src/commands/pm5.rs
+index c1d522b..59e60b1 100644
+--- a/src-tauri/src/commands/pm5.rs
++++ b/src-tauri/src/commands/pm5.rs
+@@ -133,6 +133,8 @@ pub async fn flash_pm5_complete(
+     port: String,
+     variant: String,
+ ) -> Result<String, String> {
++    // The firmware changes: the kept capabilities probe is stale from here on.
++    let _probe_cache = crate::pm3::connection::ProbeCacheGuard::new(&port);
+     flasher::pm5_provision(&app, &port, &variant)
+         .await
+         .map_err(|e| e.to_string())
+diff --git a/src-tauri/src/commands/scan.rs b/src-tauri/src/commands/scan.rs
+index 7a4aa5f..be99f2c 100644
+--- a/src-tauri/src/commands/scan.rs
++++ b/src-tauri/src/commands/scan.rs
+@@ -53,6 +53,9 @@ pub async fn scan_card(
+     let aborted = || hf_state.abort.load(Ordering::SeqCst);
+ 
+     let mut found: Option<(CardType, crate::cards::types::CardData)> = None;
++    // Output of the step 1 `hf 14a info` when it found the card, reused by the
++    // HF enrichment instead of running the same command again.
++    let mut hf14a_info: Option<String> = None;
+ 
+     let is_quick = quick_scan.unwrap_or(false);
+ 
+@@ -67,6 +70,7 @@ pub async fn scan_card(
+                 }
+                 if let Some(r) = output_parser::parse_hf14a_info_output(&out) {
+                     found = Some(r);
++                    hf14a_info = Some(out);
+                 }
+             }
+             Err(_) => {}
+@@ -232,7 +236,7 @@ pub async fn scan_card(
+             }
+             // HF enrichment
+             if card_type.frequency() == Frequency::HF {
+-                enrich_hf_data(&app, &port, &card_type, &mut card_data).await;
++                enrich_hf_data(&app, &port, &card_type, &mut card_data, hf14a_info.as_deref()).await;
+                 // MIFARE Classic subtype -> card_type resolution
+                 if card_type == CardType::MifareClassic1K || card_type == CardType::MifareClassic4K {
+                     if let Some(sub) = card_data.subtype.clone() {
+@@ -429,11 +433,60 @@ async fn enrich_t55xx_data(
+ }
+ 
+ /// Enrich HF card data with protocol-specific info commands.
++/// Which client commands the MIFARE Classic enrichment still needs.
++#[derive(Debug, PartialEq, Eq)]
++struct ClassicEnrichPlan {
++    /// `hf 14a info` is run again. Not when the scan already has its output.
++    run_14a_info: bool,
++    /// The PRNG quality is read from the `hf 14a info` output.
++    read_prng: bool,
++    /// `hf mf info` is run for the magic card generation.
++    run_mf_info: bool,
++}
++
++impl ClassicEnrichPlan {
++    /// The commands, in the order they run (what the tests compare).
++    #[cfg(test)]
++    fn commands(&self) -> Vec<&'static str> {
++        let mut commands = Vec::new();
++        if self.run_14a_info {
++            commands.push(command_builder::build_hf_14a_info());
++        }
++        if self.run_mf_info {
++            commands.push(command_builder::build_hf_mf_info());
++        }
++        commands
++    }
++}
++
++fn classic_enrich_plan(
++    decoded: &std::collections::HashMap<String, String>,
++    have_14a_info: bool,
++) -> ClassicEnrichPlan {
++    let read_prng = !decoded.contains_key("prng");
++    ClassicEnrichPlan {
++        run_14a_info: read_prng && !have_14a_info,
++        read_prng,
++        run_mf_info: !decoded.contains_key("magic"),
++    }
++}
++
++/// PRNG quality ("WEAK", "HARD" or "STATIC") from `hf 14a info` output.
++fn prng_from_14a_info(output: &str) -> Option<String> {
++    let clean = output_parser::strip_ansi(output);
++    regex::Regex::new(r"(?i)Prng\s+detection[\s.:]+(WEAK|HARD|STATIC)")
++        .ok()
++        .and_then(|re| re.captures(&clean))
++        .map(|caps| caps[1].to_uppercase())
++}
++
++/// `hf14a_info` is the output of the scan's own `hf 14a info`, if it has one.
+ async fn enrich_hf_data(
+     app: &AppHandle,
+     port: &str,
+     card_type: &CardType,
+     card_data: &mut crate::cards::types::CardData,
++    hf14a_info: Option<&str>,
+ ) {
+     match card_type {
+         CardType::MifareClassic1K | CardType::MifareClassic4K => {
+@@ -453,23 +506,20 @@ async fn enrich_hf_data(
+                     card_data.subtype = Some("Plus 2K".to_string());
+                 }
+             }
+-            if !card_data.decoded.contains_key("prng") {
+-                if let Ok(info_output) =
+-                    connection::run_command(app, port, command_builder::build_hf_14a_info()).await
+-                {
+-                    let clean = output_parser::strip_ansi(&info_output);
+-                    if let Some(caps) =
+-                        regex::Regex::new(r"(?i)Prng\s+detection[\s.:]+(WEAK|HARD|STATIC)")
+-                            .ok()
+-                            .and_then(|re| re.captures(&clean))
+-                    {
+-                        card_data
+-                            .decoded
+-                            .insert("prng".to_string(), caps[1].to_uppercase());
+-                    }
++            let plan = classic_enrich_plan(&card_data.decoded, hf14a_info.is_some());
++            if plan.read_prng {
++                let info_output = if plan.run_14a_info {
++                    connection::run_command(app, port, command_builder::build_hf_14a_info())
++                        .await
++                        .ok()
++                } else {
++                    hf14a_info.map(str::to_string)
++                };
++                if let Some(prng) = info_output.as_deref().and_then(prng_from_14a_info) {
++                    card_data.decoded.insert("prng".to_string(), prng);
+                 }
+             }
+-            if !card_data.decoded.contains_key("magic") {
++            if plan.run_mf_info {
+                 if let Ok(mf_output) =
+                     connection::run_command(app, port, command_builder::build_hf_mf_info()).await
+                 {
+@@ -741,3 +791,70 @@ pub async fn scan_for_type(
+     let _ = dumps_dir;
+     Ok(card_data)
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::{classic_enrich_plan, prng_from_14a_info, ClassicEnrichPlan};
++    use crate::pm3::{command_builder, output_parser};
++    use std::collections::HashMap;
++
++    /// Typical `hf 14a info` output of a MIFARE Classic 1K card.
++    const CLASSIC_14A_INFO: &str = "\
++[+]  UID: 3A 7F 21 9C\n\
++[+] ATQA: 00 04\n\
++[+]  SAK: 08 [2]\n\
++[+] Possible types:\n\
++[+]    MIFARE Classic 1K\n\
++[=] proprietary non iso14443-4 card found, RATS not supported\n\
++[+] Prng detection....... weak\n";
++
++    /// The `hf` commands of a full scan of this card, in order: the scan's
++    /// step 1 (the card is found by `hf 14a info`), then the enrichment.
++    fn scan_commands(card_data_decoded: &HashMap<String, String>, step1_output: &str) -> Vec<&'static str> {
++        let (_, data) = output_parser::parse_hf14a_info_output(step1_output)
++            .expect("step 1 finds the card");
++        let mut decoded = data.decoded;
++        decoded.extend(card_data_decoded.clone());
++        let mut commands = vec![command_builder::build_hf_14a_info()];
++        commands.extend(classic_enrich_plan(&decoded, true).commands());
++        commands
++    }
++
++    #[test]
++    fn a_classic_scan_runs_hf_14a_info_once() {
++        let commands = scan_commands(&HashMap::new(), CLASSIC_14A_INFO);
++        assert_eq!(commands, vec!["hf 14a info", "hf mf info"]);
++    }
++
++    #[test]
++    fn the_enrichment_reuses_the_scan_output_for_the_prng() {
++        let plan = classic_enrich_plan(&HashMap::new(), true);
++        assert_eq!(
++            plan,
++            ClassicEnrichPlan { run_14a_info: false, read_prng: true, run_mf_info: true }
++        );
++        assert_eq!(prng_from_14a_info(CLASSIC_14A_INFO).as_deref(), Some("WEAK"));
++    }
++
++    #[test]
++    fn without_the_scan_output_the_enrichment_runs_hf_14a_info_itself() {
++        // Quick scan: the card came from `hf search`, step 1 never ran.
++        let plan = classic_enrich_plan(&HashMap::new(), false);
++        assert_eq!(plan.commands(), vec!["hf 14a info", "hf mf info"]);
++    }
++
++    #[test]
++    fn known_values_are_not_read_again() {
++        let mut decoded = HashMap::new();
++        decoded.insert("prng".to_string(), "HARD".to_string());
++        decoded.insert("magic".to_string(), "Gen 1a".to_string());
++        let plan = classic_enrich_plan(&decoded, false);
++        assert!(!plan.read_prng);
++        assert!(plan.commands().is_empty());
++    }
++
++    #[test]
++    fn no_prng_line_gives_no_value() {
++        assert_eq!(prng_from_14a_info("[+]  UID: 3A 7F 21 9C\n"), None);
++    }
++}
+diff --git a/src-tauri/src/pm3/connection.rs b/src-tauri/src/pm3/connection.rs
+index f9da0bb..fd7f2d6 100644
+--- a/src-tauri/src/pm3/connection.rs
++++ b/src-tauri/src/pm3/connection.rs
+@@ -1,7 +1,8 @@
++use std::collections::HashMap;
+ use std::path::PathBuf;
+ use std::process::Stdio;
+ use std::sync::{Arc, LazyLock, Mutex};
+-use std::time::Duration;
++use std::time::{Duration, Instant};
+ 
+ use regex::Regex;
+ use serde::Serialize;
+@@ -1918,11 +1919,88 @@ async fn probe_port(app: &AppHandle, port: &str) -> Result<String, AppError> {
+     }))
+ }
+ 
++/// How long a capabilities probe stays valid for one connection.
++///
++/// On connect the wizard (`check_firmware_version`) and the version mediation
++/// (`evaluate_version_match`) both ask for the capabilities. Without a cache the
++/// device answered the same CMD_PING and CMD_CAPABILITIES twice; over BLE every
++/// request is a separate connect, so that cost four connects instead of two.
++/// A new detection or a flash clears the entry earlier (`ProbeCacheGuard`).
++const PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
++
++type ProbeSlot = Arc<tokio::sync::Mutex<Option<(Instant, ProbeResult)>>>;
++
++/// One slot per port string as the caller wrote it. Not `transport::lock_key`:
++/// that one maps every `ble:` name to one key, and two BLE devices must not
++/// share an answer.
++static PROBE_SLOTS: LazyLock<Mutex<HashMap<String, ProbeSlot>>> =
++    LazyLock::new(Default::default);
++
++fn probe_slot(port: &str) -> ProbeSlot {
++    PROBE_SLOTS
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .entry(port.to_string())
++        .or_default()
++        .clone()
++}
++
++/// Forget the cached probe of `port`. A probe that is running at that moment
++/// finishes into the old slot, which nobody asks any more.
++pub fn invalidate_probe_cache(port: &str) {
++    PROBE_SLOTS
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .remove(port);
++}
++
++/// Clears the cached probe of a port when it is created and again when it is
++/// dropped, so a flash never leaves the answer of the old firmware behind.
++pub struct ProbeCacheGuard(String);
++
++impl ProbeCacheGuard {
++    pub fn new(port: &str) -> Self {
++        invalidate_probe_cache(port);
++        Self(port.to_string())
++    }
++}
++
++impl Drop for ProbeCacheGuard {
++    fn drop(&mut self) {
++        invalidate_probe_cache(&self.0);
++    }
++}
++
++/// Run `run` unless a probe of `port` younger than `ttl` exists. Callers that
++/// arrive while a probe runs wait for it and take its answer, so the device is
++/// asked once. Errors are not kept: the next caller probes again.
++async fn probe_once_per_connection<F, Fut>(
++    port: &str,
++    ttl: Duration,
++    run: F,
++) -> Result<ProbeResult, AppError>
++where
++    F: FnOnce() -> Fut,
++    Fut: std::future::Future<Output = Result<ProbeResult, AppError>>,
++{
++    let slot = probe_slot(port);
++    let mut cached = slot.lock().await;
++    if let Some((at, result)) = cached.as_ref() {
++        if at.elapsed() < ttl {
++            return Ok(result.clone());
++        }
++    }
++    let result = run().await?;
++    *cached = Some((Instant::now(), result.clone()));
++    Ok(result)
++}
++
+ /// Probe device capabilities using Layer 1 (direct serial) with Layer 2 (stderr scraping) fallback.
+ ///
+ /// This is the primary capability detection function that should be called before
+ /// spawning any `proxmark3.exe` process. It returns detailed capability information
+ /// including the device's CAPABILITIES_VERSION, which enables version mediation.
++/// The answer is kept for one connection (`PROBE_CACHE_TTL`), see there.
+ ///
+ /// Layer 1: Direct serial probe via NG frames (CMD_PING + CMD_CAPABILITIES)
+ /// Layer 2: Fallback to stderr scraping from failed `proxmark3.exe` connection attempt
+@@ -1932,6 +2010,17 @@ pub async fn probe_device_with_fallback(
+     app: &AppHandle,
+     port: &str,
+     baudrate: u32,
++) -> Result<ProbeResult, AppError> {
++    probe_once_per_connection(port, PROBE_CACHE_TTL, || {
++        probe_device_uncached(app, port, baudrate)
++    })
++    .await
++}
++
++async fn probe_device_uncached(
++    app: &AppHandle,
++    port: &str,
++    baudrate: u32,
+ ) -> Result<ProbeResult, AppError> {
+     // Layer 1: Direct serial probe
+     match probe_device_capabilities(port, baudrate).await {
+@@ -3189,3 +3278,111 @@ pub fn get_dumps_dir() -> std::path::PathBuf {
+     }
+     std::fs::canonicalize(&dumps_dir).unwrap_or(dumps_dir)
+ }
++
++#[cfg(test)]
++mod probe_cache_tests {
++    use super::{
++        invalidate_probe_cache, probe_once_per_connection, ProbeCacheGuard, PROBE_CACHE_TTL,
++    };
++    use crate::error::AppError;
++    use crate::probe::ng_protocol::{ProbeMethod, ProbeResult};
++    use std::sync::atomic::{AtomicUsize, Ordering};
++    use std::time::Duration;
++
++    fn probe_result() -> ProbeResult {
++        ProbeResult {
++            capabilities_version: 13,
++            capabilities: None,
++            max_cmd_data_size: 512,
++            is_pm5: true,
++            method: ProbeMethod::DirectSerial,
++        }
++    }
++
++    /// Counts how often the device is really asked.
++    async fn counted(port: &str, ttl: Duration, runs: &AtomicUsize) -> Result<ProbeResult, AppError> {
++        probe_once_per_connection(port, ttl, || async {
++            runs.fetch_add(1, Ordering::SeqCst);
++            tokio::time::sleep(Duration::from_millis(30)).await;
++            Ok(probe_result())
++        })
++        .await
++    }
++
++    #[tokio::test]
++    async fn two_callers_at_once_ask_the_device_once() {
++        let port = "probe-cache-test-concurrent";
++        let runs = AtomicUsize::new(0);
++        let (a, b) = tokio::join!(
++            counted(port, PROBE_CACHE_TTL, &runs),
++            counted(port, PROBE_CACHE_TTL, &runs)
++        );
++        assert_eq!(a.unwrap().capabilities_version, 13);
++        assert_eq!(b.unwrap().capabilities_version, 13);
++        assert_eq!(runs.load(Ordering::SeqCst), 1);
++        invalidate_probe_cache(port);
++    }
++
++    #[tokio::test]
++    async fn a_later_caller_takes_the_kept_answer() {
++        let port = "probe-cache-test-later";
++        let runs = AtomicUsize::new(0);
++        counted(port, PROBE_CACHE_TTL, &runs).await.unwrap();
++        counted(port, PROBE_CACHE_TTL, &runs).await.unwrap();
++        assert_eq!(runs.load(Ordering::SeqCst), 1);
++        invalidate_probe_cache(port);
++    }
++
++    #[tokio::test]
++    async fn an_expired_answer_is_asked_for_again() {
++        let port = "probe-cache-test-expired";
++        let runs = AtomicUsize::new(0);
++        counted(port, Duration::ZERO, &runs).await.unwrap();
++        counted(port, Duration::ZERO, &runs).await.unwrap();
++        assert_eq!(runs.load(Ordering::SeqCst), 2);
++        invalidate_probe_cache(port);
++    }
++
++    #[tokio::test]
++    async fn invalidating_and_the_guard_force_a_new_probe() {
++        let port = "probe-cache-test-invalidate";
++        let runs = AtomicUsize::new(0);
++        counted(port, PROBE_CACHE_TTL, &runs).await.unwrap();
++        invalidate_probe_cache(port);
++        counted(port, PROBE_CACHE_TTL, &runs).await.unwrap();
++        assert_eq!(runs.load(Ordering::SeqCst), 2);
++        {
++            let _guard = ProbeCacheGuard::new(port);
++            counted(port, PROBE_CACHE_TTL, &runs).await.unwrap();
++        }
++        // The guard cleared the answer taken inside it when it was dropped.
++        counted(port, PROBE_CACHE_TTL, &runs).await.unwrap();
++        assert_eq!(runs.load(Ordering::SeqCst), 4);
++        invalidate_probe_cache(port);
++    }
++
++    #[tokio::test]
++    async fn a_failed_probe_is_not_kept() {
++        let port = "probe-cache-test-error";
++        let runs = AtomicUsize::new(0);
++        let failed = probe_once_per_connection(port, PROBE_CACHE_TTL, || async {
++            runs.fetch_add(1, Ordering::SeqCst);
++            Err(AppError::CommandFailed("no answer".into()))
++        })
++        .await;
++        assert!(failed.is_err());
++        counted(port, PROBE_CACHE_TTL, &runs).await.unwrap();
++        assert_eq!(runs.load(Ordering::SeqCst), 2);
++        invalidate_probe_cache(port);
++    }
++
++    #[tokio::test]
++    async fn ports_do_not_share_an_answer() {
++        let runs = AtomicUsize::new(0);
++        counted("probe-cache-test-port-a", PROBE_CACHE_TTL, &runs).await.unwrap();
++        counted("probe-cache-test-port-b", PROBE_CACHE_TTL, &runs).await.unwrap();
++        assert_eq!(runs.load(Ordering::SeqCst), 2);
++        invalidate_probe_cache("probe-cache-test-port-a");
++        invalidate_probe_cache("probe-cache-test-port-b");
++    }
++}
