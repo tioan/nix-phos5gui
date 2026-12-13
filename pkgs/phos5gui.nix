@@ -149,6 +149,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
   # `on` in $XDG_CONFIG_HOME/phos5gui/card-blink), see README. It applies on top of the ble-pairing patch, the last of the chain.
   # The port-flag patch: phosphor: --port flag for the device port, see README. On top of the previous patch, no new crates.
   # The upstream-sync patch: version check and dead parsers, see README. On top of the previous patch, no new crates.
+  # The bwm-poll patch: BWM panel polling over slow links, see README. On top of the previous patch, no new crates.
   patches = [
     ./phos5gui-unix.patch
     ./phos5gui-tcp-transport.patch
@@ -160,6 +161,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
     ./phos5gui-card-blink.patch
     ./phos5gui-port-flag.patch
     ./phos5gui-upstream-sync.patch
+    ./phos5gui-bwm-poll.patch
   ];
 
   cargoRoot = "src-tauri";

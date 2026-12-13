@@ -165,6 +165,11 @@ Not verified: the dialog in a running GUI and the commands against a real BWM.
 - two identical version strings only count as a match if they look like a client or firmware version (`<owner>/<branch>/<tag>` as the first word, each part `[A-Za-z0-9._+-]+`). The same error text on both sides (`?????`, `[!!] timeout`, `a//b`, `no version`) is a mismatch now;
 - the dead parsers `parse_rgb_status`, `parse_power_status`, `parse_fpga_status` and `parse_antenna_status` and their tests are gone; the structs stay, the commands still return them.
 
+`pkgs/phos5gui-bwm-poll.patch`, the BWM panel shows values without REFRESH, also over slow links:
+
+- every poll used to invalidate the one before it. Over `tcp:` or `ble:` an answer takes longer than the 5 s interval, so each answer arrived already stale and was dropped, and the panel stayed on "No telemetry yet" until a manual REFRESH. Now an answer is dropped only when the port or the capability changed;
+- polls do not overlap: a tick, or REFRESH, while a query is still running waits for that query (REFRESH shows its busy state until it ends).
+
 `tauri.conf.json` is changed at build time: no Windows sidecar and DLLs, only the chosen firmware and the capabilities manifest as resources. The FPGA image comes from the client's own resources.
 
 ## Updating
