@@ -13,7 +13,7 @@ index 0000000..b66f20f
 +</dict>
 +</plist>
 diff --git a/src-tauri/src/pm3/connection.rs b/src-tauri/src/pm3/connection.rs
-index 4de9d47..6ff6f62 100644
+index 3b63d0b..1f3e7d5 100644
 --- a/src-tauri/src/pm3/connection.rs
 +++ b/src-tauri/src/pm3/connection.rs
 @@ -1,6 +1,6 @@
@@ -38,9 +38,9 @@ index 4de9d47..6ff6f62 100644
  }
  
  /// Validates that a port string is a USB serial port (COM*, /dev/ttyACM*,
--/// /dev/ttyUSB*, /dev/tty.usbmodem*) or a `tcp:<host>:<port>` endpoint.
-+/// /dev/ttyUSB*, /dev/tty.usbmodem*), a `tcp:<host>:<port>` endpoint or a
-+/// `ble:<name|UUID>` device.
+-/// /dev/ttyUSB*, /dev/tty.usbmodem*, /dev/cu.usbmodem*) or a `tcp:<host>:<port>` endpoint.
++/// /dev/ttyUSB*, /dev/tty.usbmodem*, /dev/cu.usbmodem*), a `tcp:<host>:<port>`
++/// endpoint or a `ble:<name|UUID>` device.
  /// The patterns live in `probe::transport`, shared with the direct NG queries.
  fn port_is_valid(port: &str) -> bool {
      transport::is_valid_port(port)
@@ -190,7 +190,7 @@ index 4de9d47..6ff6f62 100644
      }
  }
  
-@@ -1775,12 +1859,13 @@ fn build_port_candidates() -> Vec<String> {
+@@ -1777,12 +1861,13 @@ fn build_port_candidates() -> Vec<String> {
          scored = build_fallback_candidates();
      }
  
@@ -207,7 +207,7 @@ index 4de9d47..6ff6f62 100644
      );
  
      // Sort by score descending (highest score first)
-@@ -1791,6 +1876,18 @@ fn build_port_candidates() -> Vec<String> {
+@@ -1793,6 +1878,18 @@ fn build_port_candidates() -> Vec<String> {
  
  /// Score of a `tcp:` candidate: above every serial heuristic (max 10+50+30+30).
  const TCP_CANDIDATE_SCORE: u32 = 200;
@@ -226,7 +226,7 @@ index 4de9d47..6ff6f62 100644
  
  /// Score a port based on heuristics: prefer ACM over USB on Linux,
  /// lower-numbered COM ports on Windows, and known PM3 suffixes on macOS.
-@@ -2175,6 +2272,54 @@ mod tests {
+@@ -2177,6 +2274,54 @@ mod tests {
          is_safe_pm3_command_chain, is_t55xx_memory_cmd, pm3_error_line, rejected_command,
          validate_interactive_command,
      };
@@ -1137,10 +1137,10 @@ index d6cdf27..b33cc29 100644
  pub mod ng_protocol;
  pub mod transport;
 diff --git a/src-tauri/src/probe/ng_protocol.rs b/src-tauri/src/probe/ng_protocol.rs
-index e8cec71..50c71cd 100644
+index 16a221d..d5b914d 100644
 --- a/src-tauri/src/probe/ng_protocol.rs
 +++ b/src-tauri/src/probe/ng_protocol.rs
-@@ -199,6 +199,53 @@ pub fn build_ng_frame(cmd: u16, payload: &[u8]) -> Vec<u8> {
+@@ -188,6 +188,55 @@ pub fn build_ng_frame(cmd: u16, payload: &[u8]) -> Vec<u8> {
      frame
  }
  
@@ -1159,7 +1159,8 @@ index e8cec71..50c71cd 100644
 +    frame.extend_from_slice(&cmd.to_le_bytes());
 +    frame.extend_from_slice(data);
 +    let crc = crc16(&frame);
-+    frame.extend_from_slice(&crc.to_le_bytes());
++    // High byte first, like the firmware's responses (see build_ng_frame).
++    frame.extend_from_slice(&crc.to_be_bytes());
 +    frame
 +}
 +
@@ -1184,7 +1185,8 @@ index e8cec71..50c71cd 100644
 +        return Ok(None);
 +    }
 +    let body_end = COMMAND_PREAMBLE_LEN + length;
-+    let crc = u16::from_le_bytes([buf[body_end], buf[body_end + 1]]);
++    // High byte first, as build_ng_frame writes it.
++    let crc = u16::from_be_bytes([buf[body_end], buf[body_end + 1]]);
 +    if crc != crc16(&buf[..body_end]) {
 +        return Err(AppError::CommandFailed("NG request CRC mismatch".into()));
 +    }
@@ -1194,7 +1196,7 @@ index e8cec71..50c71cd 100644
  /// Read and validate a response NG frame from `port`.
  pub fn read_ng_response<R: Read + ?Sized>(port: &mut R) -> Result<NgResponse, AppError> {
      // Preamble.
-@@ -768,6 +815,166 @@ mod tests {
+@@ -517,6 +566,156 @@ mod tests {
          frame
      }
  
@@ -1206,7 +1208,7 @@ index e8cec71..50c71cd 100644
 +            expected[7] = 7;
 +            let crc = crc16(&expected[..expected.len() - 2]);
 +            let n = expected.len();
-+            expected[n - 2..].copy_from_slice(&crc.to_le_bytes());
++            expected[n - 2..].copy_from_slice(&crc.to_be_bytes());
 +            expected
 +        });
 +        let resp = read_ng_response(&mut std::io::Cursor::new(wire)).expect("valid frame");
@@ -1237,16 +1239,6 @@ index e8cec71..50c71cd 100644
 +        let last = bad_crc.len() - 1;
 +        bad_crc[last] ^= 0x55;
 +        assert!(parse_ng_request(&bad_crc).is_err());
-+    }
-+
-+    #[tokio::test]
-+    async fn fpga_bitstream_load_is_refused_over_ble_before_any_client_starts() {
-+        // A client spawn on a missing device would fail differently (or hang
-+        // on a scan), so the exact message proves the check ran first.
-+        let err = load_fpga_bitstream_raw("ble:Proxmark5", 115200, &[1, 2, 3])
-+            .await
-+            .err();
-+        assert!(err.expect("refusal").to_string().contains("only allowed over USB"));
 +    }
 +
 +    #[test]
@@ -1362,10 +1354,10 @@ index e8cec71..50c71cd 100644
      fn read_ng_response_parses_a_frame_from_any_reader() {
          let wire = response_frame(CMD_CEP_STATUS, 0, &[1, 2, 3]);
 diff --git a/src-tauri/src/probe/transport.rs b/src-tauri/src/probe/transport.rs
-index 98377b7..b91feff 100644
+index 9c4c0db..e839b2c 100644
 --- a/src-tauri/src/probe/transport.rs
 +++ b/src-tauri/src/probe/transport.rs
-@@ -1,20 +1,27 @@
+@@ -1,21 +1,28 @@
 -//! Transport selection for direct NG access: USB serial or `tcp:<host>:<port>`.
 +//! Transport selection for direct NG access: USB serial, `tcp:<host>:<port>`
 +//! or `ble:<name|UUID>`.
@@ -1381,11 +1373,12 @@ index 98377b7..b91feff 100644
 +//! query on such a port is relayed through a client process, see `client_ng`.
  
  use std::io::{Read, Write};
- use std::net::{TcpStream, ToSocketAddrs};
+ use std::collections::HashMap;
+ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
  use std::path::PathBuf;
 +use std::sync::atomic::{AtomicBool, Ordering};
- use std::sync::LazyLock;
- use std::time::Duration;
+ use std::sync::{LazyLock, Mutex};
+ use std::time::{Duration, Instant};
  
  use regex::Regex;
  
@@ -1393,8 +1386,8 @@ index 98377b7..b91feff 100644
 +use crate::probe::client_ng;
  
  /// USB serial port names the GUI accepts: COM1-COM256+ (Windows),
- /// /dev/ttyACM0-99 and /dev/ttyUSB0-99 (Linux), /dev/tty.usbmodem* (macOS).
-@@ -29,14 +36,29 @@ static SERIAL_PORT_RE: LazyLock<Regex> = LazyLock::new(|| {
+ /// /dev/ttyACM0-99 and /dev/ttyUSB0-99 (Linux), /dev/tty.usbmodem* and
+@@ -31,14 +38,29 @@ static SERIAL_PORT_RE: LazyLock<Regex> = LazyLock::new(|| {
  /// Prefix of a network port, the same spelling the `proxmark3` client uses.
  const TCP_PREFIX: &str = "tcp:";
  
@@ -1427,7 +1420,7 @@ index 98377b7..b91feff 100644
  pub const TCP_PORTS_ENV: &str = "PHOSPHOR_TCP_PORTS";
  
  /// Config file with the same list, relative to the config directory. An app
-@@ -56,6 +78,8 @@ pub enum PortKind {
+@@ -64,6 +86,8 @@ pub enum PortKind {
      Serial,
      /// A network endpoint reached through `tcp:<host>:<port>`.
      Tcp { host: String, port: u16 },
@@ -1436,7 +1429,7 @@ index 98377b7..b91feff 100644
  }
  
  /// Parse `tcp:<host>:<port>` into host and port.
-@@ -80,6 +104,24 @@ pub fn parse_tcp_port(port: &str) -> Option<(String, u16)> {
+@@ -88,6 +112,24 @@ pub fn parse_tcp_port(port: &str) -> Option<(String, u16)> {
      Some((host.to_string(), number))
  }
  
@@ -1461,7 +1454,7 @@ index 98377b7..b91feff 100644
  fn is_valid_host(host: &str) -> bool {
      if host.is_empty() || host.len() > 253 {
          return false;
-@@ -101,7 +143,10 @@ pub fn classify_port(port: &str) -> Option<PortKind> {
+@@ -109,7 +151,10 @@ pub fn classify_port(port: &str) -> Option<PortKind> {
      if SERIAL_PORT_RE.is_match(port) {
          return Some(PortKind::Serial);
      }
@@ -1473,8 +1466,8 @@ index 98377b7..b91feff 100644
  }
  
  /// Whether `port` may be passed to the client and to direct NG queries.
-@@ -114,13 +159,23 @@ pub fn is_network_port(port: &str) -> bool {
-     matches!(classify_port(port), Some(PortKind::Tcp { .. }))
+@@ -131,13 +176,23 @@ pub fn needs_name_resolution(port: &str) -> bool {
+     }
  }
  
 +/// Whether `port` is a BLE device.
@@ -1498,7 +1491,7 @@ index 98377b7..b91feff 100644
          return Err(AppError::CommandFailed(format!(
              "{what} is only allowed over USB, not over {port}. Connect the Proxmark5 with a USB cable."
          )));
-@@ -130,7 +185,11 @@ pub fn require_usb_for_flashing(port: &str, what: &str) -> Result<(), AppError>
+@@ -147,7 +202,11 @@ pub fn require_usb_for_flashing(port: &str, what: &str) -> Result<(), AppError>
  
  /// Key of the per-port lock. Host names are case-insensitive, so `tcp:PM5.local:18888`
  /// and `tcp:pm5.local:18888` must share one lock: the BWM serves one client at a time.
@@ -1510,7 +1503,7 @@ index 98377b7..b91feff 100644
      match parse_tcp_port(port) {
          Some((host, number)) => format!("{TCP_PREFIX}{}:{number}", host.to_ascii_lowercase()),
          None => port.to_string(),
-@@ -139,23 +198,29 @@ pub fn lock_key(port: &str) -> String {
+@@ -156,23 +215,29 @@ pub fn lock_key(port: &str) -> String {
  
  /// Scale a USB-tuned timeout for the link behind `port`.
  pub fn scale_timeout(port: &str, base: Duration) -> Duration {
@@ -1546,7 +1539,7 @@ index 98377b7..b91feff 100644
          if !seen.contains(&key) {
              seen.push(key);
              out.push(entry.to_string());
-@@ -200,11 +265,11 @@ pub fn merge_tcp_port_sources(env: Option<&str>, file: Option<&str>) -> Vec<Stri
+@@ -217,11 +282,11 @@ pub fn merge_tcp_port_sources(env: Option<&str>, file: Option<&str>) -> Vec<Stri
      if let Some(file) = file {
          all.push_str(&strip_comments(file));
      }
@@ -1561,8 +1554,8 @@ index 98377b7..b91feff 100644
  pub fn configured_tcp_ports() -> Vec<String> {
      let env = std::env::var(TCP_PORTS_ENV).ok();
      let file = tcp_ports_file_path(
-@@ -230,13 +295,42 @@ pub fn is_reachable(port: &str, timeout: Duration) -> bool {
-     addrs.any(|addr| TcpStream::connect_timeout(&addr, timeout).is_ok())
+@@ -300,13 +365,42 @@ fn forget_resolution(host: &str, port: u16) {
+     }
  }
  
 +/// Whether a persistent client session currently holds the BLE link.
@@ -1605,7 +1598,7 @@ index 98377b7..b91feff 100644
  ///
  /// The caller holds the per-port lock (`ng_protocol::port_serial_lock`), as
  /// before: this function only opens the link.
-@@ -263,6 +357,14 @@ pub fn open_stream(
+@@ -335,6 +429,14 @@ pub fn open_stream(
              stream.set_nodelay(true).map_err(|e| fail(&e))?;
              Ok(Box::new(stream))
          }
@@ -1620,7 +1613,7 @@ index 98377b7..b91feff 100644
          _ => {
              let serial = serialport::new(port, baudrate)
                  .timeout(timeout)
-@@ -353,6 +455,108 @@ mod tests {
+@@ -426,6 +528,108 @@ mod tests {
          }
      }
  
@@ -1729,7 +1722,7 @@ index 98377b7..b91feff 100644
      #[test]
      fn flashing_is_refused_over_tcp_only() {
          let err = require_usb_for_flashing("tcp:192.168.4.1:18888", "Firmware flashing")
-@@ -385,9 +589,9 @@ mod tests {
+@@ -458,9 +662,9 @@ mod tests {
  
      #[test]
      fn tcp_port_list_keeps_valid_unique_entries() {

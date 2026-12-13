@@ -21,6 +21,24 @@ in
       defaultText = lib.literalExpression "nix-phos5gui.packages.\${system}.phos5gui";
       description = "The Phos5GUI package.";
     };
+    firmwareVariants = lib.mkOption {
+      type = lib.types.listOf (
+        lib.types.enum [
+          "standard"
+          "bwm"
+        ]
+      );
+      default = [
+        "standard"
+        "bwm"
+      ];
+      example = [ "bwm" ];
+      description = ''
+        PM5 firmware the GUI offers to flash, built from the client's source.
+        "bwm" comes with the client; "standard" is a second proxmark3 build.
+        [ ] leaves the firmware out.
+      '';
+    };
     users = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
@@ -30,8 +48,10 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    environment.systemPackages = [ cfg.package ];
-    services.udev.packages = [ cfg.package.passthru.pm3Bwm ];
+    environment.systemPackages = [
+      (cfg.package.override { inherit (cfg) firmwareVariants; })
+    ];
+    services.udev.packages = [ cfg.package.passthru.proxmark3-pm5 ];
     users.users = lib.genAttrs cfg.users (_: {
       extraGroups = [ "dialout" ];
     });

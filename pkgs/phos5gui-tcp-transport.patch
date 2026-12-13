@@ -1,5 +1,5 @@
 diff --git a/src-tauri/src/commands/firmware.rs b/src-tauri/src/commands/firmware.rs
-index 3386ae6..9fb4064 100644
+index 004da70..7387b11 100644
 --- a/src-tauri/src/commands/firmware.rs
 +++ b/src-tauri/src/commands/firmware.rs
 @@ -14,6 +14,7 @@ use crate::pm5::capabilities::{
@@ -17,7 +17,7 @@ index 3386ae6..9fb4064 100644
 +// USB ports only: this regex is deliberately NOT extended with tcp: because
 +// everything that uses it flashes firmware.
  static PORT_RE: LazyLock<Regex> = LazyLock::new(|| {
-     Regex::new(r"^(COM[1-9]\d*|/dev/tty(ACM|USB)\d{1,2}|/dev/tty\.usbmodem\w+)$")
+     Regex::new(r"^(COM[1-9]\d*|/dev/tty(ACM|USB)\d{1,2}|/dev/(tty|cu)\.usbmodem\w+)$")
          .expect("bad port regex")
 @@ -130,6 +133,8 @@ pub async fn flash_pm5_firmware(
      port: String,
@@ -98,18 +98,18 @@ index f78961e..21034f4 100644
      let args: Vec<String> = vec![port.to_string(), "hw bootloader".to_string()];
      run_blocking_command(&bin, &args)?;
 diff --git a/src-tauri/src/flasher/pm5_provision.rs b/src-tauri/src/flasher/pm5_provision.rs
-index fc20dee..b9a458f 100644
+index f791f6b..3cb3470 100644
 --- a/src-tauri/src/flasher/pm5_provision.rs
 +++ b/src-tauri/src/flasher/pm5_provision.rs
-@@ -10,6 +10,7 @@ use crate::flasher::client_flasher;
+@@ -9,6 +9,7 @@ use crate::error::AppError;
+ use crate::flasher::client_flasher;
  use crate::pm5::bwm::parse_battery_status;
- use crate::pm5::fpga::parse_fpga_status;
  use crate::probe::ng_protocol;
 +use crate::probe::transport;
  
  #[derive(Debug, Clone, Serialize)]
  struct FlashProgress {
-@@ -77,6 +78,8 @@ fn resolve_pm5_firmware(app: &AppHandle, variant: &str) -> Result<(PathBuf, Path
+@@ -76,6 +77,8 @@ fn resolve_pm5_firmware(app: &AppHandle, variant: &str) -> Result<(PathBuf, Path
  /// 3) FPGA bitstream load
  /// 4) Verify BWM + FPGA status
  pub async fn pm5_provision(app: &AppHandle, port: &str, variant: &str) -> Result<String, AppError> {
@@ -119,7 +119,7 @@ index fc20dee..b9a458f 100644
      if variant != "standard" && variant != "bwm" {
          return Err(AppError::CommandFailed(format!(
 diff --git a/src-tauri/src/pm3/connection.rs b/src-tauri/src/pm3/connection.rs
-index b4f0221..4de9d47 100644
+index 159c725..3b63d0b 100644
 --- a/src-tauri/src/pm3/connection.rs
 +++ b/src-tauri/src/pm3/connection.rs
 @@ -18,6 +18,7 @@ use crate::pm3::output_parser::strip_ansi;
@@ -130,19 +130,20 @@ index b4f0221..4de9d47 100644
  
  /// Payload emitted as `pm3-output` events for the live terminal panel.
  #[derive(Debug, Clone, Serialize)]
-@@ -158,13 +159,12 @@ fn pm3_scope_names() -> Vec<&'static str> {
+@@ -158,14 +159,12 @@ fn pm3_scope_names() -> Vec<&'static str> {
      names
  }
  
 -/// Validates that a port string matches expected serial port patterns.
 -/// Accepts COM1-COM256+ (Windows), /dev/ttyACM0-99, /dev/ttyUSB0-99 (Linux),
--/// and /dev/tty.usbmodem* (macOS).
+-/// and /dev/tty.usbmodem* or /dev/cu.usbmodem* (macOS; port enumeration
+-/// returns both, and detection may pick either).
 -static PORT_RE: LazyLock<Regex> = LazyLock::new(|| {
--    Regex::new(r"^(COM[1-9]\d*|/dev/tty(ACM|USB)\d{1,2}|/dev/tty\.usbmodem\w+)$")
+-    Regex::new(r"^(COM[1-9]\d*|/dev/tty(ACM|USB)\d{1,2}|/dev/(tty|cu)\.usbmodem\w+)$")
 -        .expect("bad port regex")
 -});
 +/// Validates that a port string is a USB serial port (COM*, /dev/ttyACM*,
-+/// /dev/ttyUSB*, /dev/tty.usbmodem*) or a `tcp:<host>:<port>` endpoint.
++/// /dev/ttyUSB*, /dev/tty.usbmodem*, /dev/cu.usbmodem*) or a `tcp:<host>:<port>` endpoint.
 +/// The patterns live in `probe::transport`, shared with the direct NG queries.
 +fn port_is_valid(port: &str) -> bool {
 +    transport::is_valid_port(port)
@@ -150,7 +151,7 @@ index b4f0221..4de9d47 100644
  
  /// Regex to extract device and client capability versions from the mismatch error.
  /// Matches: "Capabilities structure version sent by Proxmark3 is not the one expected by this client! (v13 != v11)"
-@@ -279,7 +279,7 @@ async fn execute_pm3(
+@@ -280,7 +279,7 @@ async fn execute_pm3(
      tolerate_nonzero: bool,
  ) -> Result<String, AppError> {
      // Validate port format to prevent command injection via subprocess args
@@ -159,7 +160,7 @@ index b4f0221..4de9d47 100644
          return Err(AppError::CommandFailed(format!("Invalid port: {}", port)));
      }
  
-@@ -304,6 +304,8 @@ async fn execute_pm3(
+@@ -305,6 +304,8 @@ async fn execute_pm3(
      // One PM3 process at a time per port. The sidecar path locks per-port inside
      // `run_binary_direct`; the scope-name spawns below lock per-port around each
      // spawn. Neither nests, so the shared `port_serial_lock` cannot deadlock.
@@ -168,7 +169,7 @@ index b4f0221..4de9d47 100644
      // Start the clock BEFORE the binary lookup so the logged duration includes
      // spawn overhead. Without this a "slow" command and a "hung" command look
      // identical in the log.
-@@ -1050,7 +1052,7 @@ impl Pm5Session {
+@@ -1051,7 +1052,7 @@ impl Pm5Session {
  /// initial prompt. The caller is responsible for holding the per-port lock across
  /// the spawn (see `ManagedPm5Session::start`).
  pub async fn start_persistent_session(port: &str) -> Result<Pm5Session, AppError> {
@@ -177,7 +178,7 @@ index b4f0221..4de9d47 100644
          return Err(AppError::CommandFailed(format!("Invalid port: {port}")));
      }
  
-@@ -1104,7 +1106,9 @@ pub async fn start_persistent_session(port: &str) -> Result<Pm5Session, AppError
+@@ -1105,7 +1106,9 @@ pub async fn start_persistent_session(port: &str) -> Result<Pm5Session, AppError
          reader: BufReader::new(stdout),
          buffer: String::new(),
      };
@@ -188,7 +189,7 @@ index b4f0221..4de9d47 100644
      Ok(session)
  }
  
-@@ -1216,7 +1220,7 @@ where
+@@ -1217,7 +1220,7 @@ where
      F: FnMut(&str),
  {
      // Validate port
@@ -197,7 +198,7 @@ index b4f0221..4de9d47 100644
          return Err(AppError::CommandFailed(format!("Invalid port: {}", port)));
      }
  
-@@ -1227,6 +1231,8 @@ where
+@@ -1228,6 +1231,8 @@ where
          ));
      }
  
@@ -206,7 +207,7 @@ index b4f0221..4de9d47 100644
      emit_output(app, &format!("pm3 --> {}", cmd), false);
  
      // Serialise this port with direct serial queries and one-shot command
-@@ -1454,6 +1460,14 @@ pub async fn detect_device(app: &AppHandle) -> Result<(String, String, String),
+@@ -1455,6 +1460,14 @@ pub async fn detect_device(app: &AppHandle) -> Result<(String, String, String),
      for port in &candidates {
          emit_output(app, &format!("[=] Knocking on {}...", port), false);
  
@@ -221,7 +222,7 @@ index b4f0221..4de9d47 100644
          match probe_port(app, port).await {
              Ok(output) => {
                  if let Some((model, firmware)) = parse_hw_version(&output) {
-@@ -1526,10 +1540,11 @@ pub async fn detect_device(app: &AppHandle) -> Result<(String, String, String),
+@@ -1527,10 +1540,11 @@ pub async fn detect_device(app: &AppHandle) -> Result<(String, String, String),
  /// Uses DETECT_TIMEOUT (3s) instead of the full PM3_COMMAND_TIMEOUT (30s)
  /// so scanning 40 COM ports completes quickly.
  async fn probe_port(app: &AppHandle, port: &str) -> Result<String, AppError> {
@@ -234,7 +235,7 @@ index b4f0221..4de9d47 100644
  
      let scope_names = pm3_scope_names();
      let mut first_spawn_error: Option<AppError> = None;
-@@ -1541,7 +1556,7 @@ async fn probe_port(app: &AppHandle, port: &str) -> Result<String, AppError> {
+@@ -1542,7 +1556,7 @@ async fn probe_port(app: &AppHandle, port: &str) -> Result<String, AppError> {
              .args(["-p", port, "-f", "-c", "hw version"])
              .output();
  
@@ -243,7 +244,7 @@ index b4f0221..4de9d47 100644
              Err(_) => {
                  // Port timed out -- likely no device. Skip to next port.
                  return Err(AppError::Timeout(format!(
-@@ -1635,10 +1650,11 @@ pub async fn probe_device_with_fallback(
+@@ -1636,10 +1650,11 @@ pub async fn probe_device_with_fallback(
          }
      }
  
@@ -256,7 +257,7 @@ index b4f0221..4de9d47 100644
  
      let scope_names = pm3_scope_names();
      let mut first_spawn_error: Option<AppError> = None;
-@@ -1650,7 +1666,7 @@ pub async fn probe_device_with_fallback(
+@@ -1651,7 +1666,7 @@ pub async fn probe_device_with_fallback(
              .args(["-p", port, "-f", "-c", "hw version"])
              .output();
  
@@ -265,31 +266,33 @@ index b4f0221..4de9d47 100644
              Err(_) => {
                  return Err(AppError::Timeout(format!(
                      "Port {} timed out during Layer 2 probe",
-@@ -1725,6 +1741,23 @@ pub async fn probe_device_with_fallback(
+@@ -1726,6 +1741,25 @@ pub async fn probe_device_with_fallback(
      }))
  }
  
 +/// Fast reachability gate for `tcp:` candidates (USB ports always pass).
 +/// Name resolution is not covered by the connect timeout, so the whole check
-+/// is bounded here as well.
++/// is bounded here as well; a host name gets `RESOLVE_TIMEOUT` on top, since
++/// mDNS lookups on macOS take several seconds.
 +async fn network_port_reachable(port: &str) -> bool {
 +    if !transport::is_network_port(port) {
 +        return true;
++    }
++    let mut bound = transport::REACHABILITY_TIMEOUT * 2;
++    if transport::needs_name_resolution(port) {
++        bound += transport::RESOLVE_TIMEOUT;
 +    }
 +    let owned = port.to_string();
 +    let check = tokio::task::spawn_blocking(move || {
 +        transport::is_reachable(&owned, transport::REACHABILITY_TIMEOUT)
 +    });
-+    matches!(
-+        timeout(transport::REACHABILITY_TIMEOUT * 2, check).await,
-+        Ok(Ok(true))
-+    )
++    matches!(timeout(bound, check).await, Ok(Ok(true)))
 +}
 +
  fn build_port_candidates() -> Vec<String> {
      // Get available ports from serialport and score them
      let mut scored = Vec::new();
-@@ -1742,12 +1775,23 @@ fn build_port_candidates() -> Vec<String> {
+@@ -1743,12 +1777,23 @@ fn build_port_candidates() -> Vec<String> {
          scored = build_fallback_candidates();
      }
  
@@ -313,6 +316,55 @@ index b4f0221..4de9d47 100644
  /// Score a port based on heuristics: prefer ACM over USB on Linux,
  /// lower-numbered COM ports on Windows, and known PM3 suffixes on macOS.
  fn score_port(port_name: &str, port_type: &serialport::SerialPortType) -> u32 {
+diff --git a/src-tauri/src/pm3/version.rs b/src-tauri/src/pm3/version.rs
+index 4e5e0ce..c1750b5 100644
+--- a/src-tauri/src/pm3/version.rs
++++ b/src-tauri/src/pm3/version.rs
+@@ -185,6 +185,11 @@ fn extract_base_version(version: &str) -> Option<String> {
+ fn parse_model(output: &str) -> String {
+     for line in output.lines() {
+         let trimmed = line.trim();
++        // Client status lines ("[+] Using UART port tcp:Proxmark5.local:18888")
++        // can carry a host name with "Proxmark" in it; the model is never one.
++        if is_status_line(trimmed) {
++            continue;
++        }
+         if (trimmed.contains("Prox") && trimmed.contains("RFID")) || trimmed.contains("Proxmark") {
+             let cleaned = trimmed.trim_matches(|c: char| !c.is_alphanumeric() && c != ' ');
+             if !cleaned.is_empty() {
+@@ -195,6 +200,17 @@ fn parse_model(output: &str) -> String {
+     "Proxmark3".to_string()
+ }
+ 
++/// A client message line such as `[+] ...`, `[=] ...` or `[!!] ...`.
++fn is_status_line(line: &str) -> bool {
++    let Some(rest) = line.strip_prefix('[') else {
++        return false;
++    };
++    match rest.find(']') {
++        Some(end) => end > 0 && rest[..end].chars().all(|c| "+-=!#?".contains(c)),
++        None => false,
++    }
++}
++
+ // ---------------------------------------------------------------------------
+ // Tests
+ // ---------------------------------------------------------------------------
+@@ -405,4 +421,14 @@ OS......... Iceman/master/v4.20469-164-g0e95c62ad-suspect 2025-08-02 22:16:55 ef
+         );
+         assert!(!info.versions_match, "should NOT match — different commits");
+     }
++
++    #[test]
++    fn model_ignores_host_names_in_status_lines() {
++        let out = "[+] Using UART port tcp:Proxmark5.local:18888\n\
++                   [+] Communicating with PM3 over FPC UART over TCP\n\
++                   [fpc|tcp|script] pm5 --> hw version\n\
++                    [ Proxmark5 ]\n";
++        assert_eq!(parse_model(out).trim(), "Proxmark5");
++        assert_eq!(parse_model("[=] tcp:proxmark-lab:18888\n"), "Proxmark3");
++    }
+ }
 diff --git a/src-tauri/src/probe/mod.rs b/src-tauri/src/probe/mod.rs
 index 07cee29..d6cdf27 100644
 --- a/src-tauri/src/probe/mod.rs
@@ -322,7 +374,7 @@ index 07cee29..d6cdf27 100644
  pub mod ng_protocol;
 +pub mod transport;
 diff --git a/src-tauri/src/probe/ng_protocol.rs b/src-tauri/src/probe/ng_protocol.rs
-index 2fac64d..e8cec71 100644
+index dd768ef..16a221d 100644
 --- a/src-tauri/src/probe/ng_protocol.rs
 +++ b/src-tauri/src/probe/ng_protocol.rs
 @@ -1,13 +1,14 @@
@@ -352,7 +404,7 @@ index 2fac64d..e8cec71 100644
          .or_insert_with(|| Arc::new(AsyncMutex::new(())))
          .clone()
  }
-@@ -197,7 +200,7 @@ pub fn build_ng_frame(cmd: u16, payload: &[u8]) -> Vec<u8> {
+@@ -186,7 +189,7 @@ pub fn build_ng_frame(cmd: u16, payload: &[u8]) -> Vec<u8> {
  }
  
  /// Read and validate a response NG frame from `port`.
@@ -361,7 +413,7 @@ index 2fac64d..e8cec71 100644
      // Preamble.
      let mut pre = [0u8; RESPONSE_PREAMBLE_LEN];
      port.read_exact(&mut pre).map_err(|e| {
-@@ -267,12 +270,7 @@ pub async fn probe_device_capabilities(port: &str, baudrate: u32) -> Result<Prob
+@@ -259,12 +262,7 @@ pub async fn probe_device_capabilities(port: &str, baudrate: u32) -> Result<Prob
      let port_owned = port.to_string();
      let result = tokio::task::spawn_blocking(move || -> Result<ProbeResult, AppError> {
          // 1. Open the serial port directly.
@@ -375,7 +427,7 @@ index 2fac64d..e8cec71 100644
  
          // 2. Send CMD_PING (NG frame) with an incrementing 32-byte pattern.
          let ping_payload: Vec<u8> = (0..PING_PAYLOAD_LEN as u8).collect();
-@@ -347,12 +345,7 @@ pub async fn query_bwm_battery_raw(port: &str, baudrate: u32) -> Result<Vec<u8>,
+@@ -339,12 +337,7 @@ pub async fn query_bwm_battery_raw(port: &str, baudrate: u32) -> Result<Vec<u8>,
      let _guard = lock.lock().await;
      let port = port.to_string();
      let result = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
@@ -389,7 +441,7 @@ index 2fac64d..e8cec71 100644
  
          let frame = build_ng_frame(CMD_PM5_BWM_GET_BATTERY, &[]);
          sp.write_all(&frame).map_err(|e| {
-@@ -385,12 +378,7 @@ pub async fn query_cep_status_raw(port: &str, baudrate: u32) -> Result<Vec<u8>,
+@@ -377,12 +370,7 @@ pub async fn query_cep_status_raw(port: &str, baudrate: u32) -> Result<Vec<u8>,
      let _guard = lock.lock().await;
      let port = port.to_string();
      let result = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
@@ -403,58 +455,7 @@ index 2fac64d..e8cec71 100644
  
          let frame = build_ng_frame(CMD_CEP_STATUS, &[]);
          sp.write_all(&frame)
-@@ -422,12 +410,7 @@ pub async fn query_fpga_status_raw(port: &str, baudrate: u32) -> Result<Vec<u8>,
-     let _guard = lock.lock().await;
-     let port = port.to_string();
-     let result = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
--        let mut sp = serialport::new(&port, baudrate)
--            .timeout(Duration::from_millis(5000))
--            .open()
--            .map_err(|e| {
--                AppError::CommandFailed(format!("Failed to open serial port {port}: {e}"))
--            })?;
-+        let mut sp = transport::open_stream(&port, baudrate, Duration::from_millis(5000))?;
- 
-         let frame = build_ng_frame(CMD_FPGA_STATUS, &[]);
-         sp.write_all(&frame).map_err(|e| {
-@@ -471,6 +454,8 @@ pub async fn load_fpga_bitstream_raw(
-     baudrate: u32,
-     bitstream: &[u8],
- ) -> Result<Vec<u8>, AppError> {
-+    // A dropped wireless link mid-load would leave the FPGA unconfigured.
-+    transport::require_usb_for_flashing(port, "FPGA bitstream loading")?;
-     if bitstream.is_empty() {
-         return Err(AppError::CommandFailed("FPGA bitstream is empty".into()));
-     }
-@@ -487,12 +472,7 @@ pub async fn load_fpga_bitstream_raw(
-     let port = port.to_string();
-     let bitstream = bitstream.to_vec();
-     let result = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
--        let mut sp = serialport::new(&port, baudrate)
--            .timeout(Duration::from_secs(10))
--            .open()
--            .map_err(|e| {
--                AppError::CommandFailed(format!("Failed to open serial port {port}: {e}"))
--            })?;
-+        let mut sp = transport::open_stream(&port, baudrate, Duration::from_secs(10))?;
- 
-         let frame = build_fpga_bitstream_frame(&bitstream);
-         sp.write_all(&frame).map_err(|e| {
-@@ -525,12 +505,7 @@ pub async fn query_rgb_status_raw(port: &str, baudrate: u32) -> Result<Vec<u8>,
-     let _guard = lock.lock().await;
-     let port = port.to_string();
-     let result = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
--        let mut sp = serialport::new(&port, baudrate)
--            .timeout(Duration::from_millis(2000))
--            .open()
--            .map_err(|e| {
--                AppError::CommandFailed(format!("Failed to open serial port {port}: {e}"))
--            })?;
-+        let mut sp = transport::open_stream(&port, baudrate, Duration::from_millis(2000))?;
- 
-         let frame = build_ng_frame(CMD_PM5_RGB_GET_STATUS, &[]);
-         sp.write_all(&frame).map_err(|e| {
-@@ -568,12 +543,7 @@ pub async fn send_rgb_command_raw(
+@@ -419,12 +407,7 @@ pub async fn send_rgb_command_raw(
      let port = port.to_string();
      let payload = payload.to_vec();
      let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
@@ -468,35 +469,7 @@ index 2fac64d..e8cec71 100644
  
          let frame = build_ng_frame(CMD_PM5_RGB_SET_COLOR, &payload);
          sp.write_all(&frame).map_err(|e| {
-@@ -606,12 +576,7 @@ pub async fn query_power_status_raw(port: &str, baudrate: u32) -> Result<Vec<u8>
-     let _guard = lock.lock().await;
-     let port = port.to_string();
-     let result = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
--        let mut sp = serialport::new(&port, baudrate)
--            .timeout(Duration::from_millis(2000))
--            .open()
--            .map_err(|e| {
--                AppError::CommandFailed(format!("Failed to open serial port {port}: {e}"))
--            })?;
-+        let mut sp = transport::open_stream(&port, baudrate, Duration::from_millis(2000))?;
- 
-         let frame = build_ng_frame(CMD_PM5_POWER_GET_STATUS, &[]);
-         sp.write_all(&frame).map_err(|e| {
-@@ -649,12 +614,7 @@ pub async fn send_power_command_raw(
-     let port = port.to_string();
-     let payload = payload.to_vec();
-     let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
--        let mut sp = serialport::new(&port, baudrate)
--            .timeout(Duration::from_millis(2000))
--            .open()
--            .map_err(|e| {
--                AppError::CommandFailed(format!("Failed to open serial port {port}: {e}"))
--            })?;
-+        let mut sp = transport::open_stream(&port, baudrate, Duration::from_millis(2000))?;
- 
-         let frame = build_ng_frame(CMD_PM5_POWER_SET_RAIL, &payload);
-         sp.write_all(&frame).map_err(|e| {
-@@ -687,12 +647,7 @@ pub async fn query_factory_info_raw(port: &str, baudrate: u32) -> Result<Vec<u8>
+@@ -457,12 +440,7 @@ pub async fn query_factory_info_raw(port: &str, baudrate: u32) -> Result<Vec<u8>
      let _guard = lock.lock().await;
      let port = port.to_string();
      let result = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
@@ -510,21 +483,7 @@ index 2fac64d..e8cec71 100644
  
          let frame = build_ng_frame(CMD_PM5_GET_FACTORY_INFO, &[]);
          sp.write_all(&frame).map_err(|e| {
-@@ -725,12 +680,7 @@ pub async fn query_antenna_status_raw(port: &str, baudrate: u32) -> Result<Vec<u
-     let _guard = lock.lock().await;
-     let port = port.to_string();
-     let result = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
--        let mut sp = serialport::new(&port, baudrate)
--            .timeout(Duration::from_millis(2000))
--            .open()
--            .map_err(|e| {
--                AppError::CommandFailed(format!("Failed to open serial port {port}: {e}"))
--            })?;
-+        let mut sp = transport::open_stream(&port, baudrate, Duration::from_millis(2000))?;
- 
-         let frame = build_ng_frame(CMD_PM5_ANTENNA_GET_STATUS, &[]);
-         sp.write_all(&frame).map_err(|e| {
-@@ -794,4 +744,97 @@ mod tests {
+@@ -514,4 +492,89 @@ mod tests {
          assert!(Arc::ptr_eq(&a1, &a2));
          assert!(!Arc::ptr_eq(&a1, &b));
      }
@@ -548,7 +507,8 @@ index 2fac64d..e8cec71 100644
 +        frame.extend_from_slice(&cmd.to_le_bytes());
 +        frame.extend_from_slice(data);
 +        let crc = crc16(&frame);
-+        frame.extend_from_slice(&crc.to_le_bytes());
++        // Same byte order as the firmware's responses: high byte first.
++        frame.extend_from_slice(&crc.to_be_bytes());
 +        frame
 +    }
 +
@@ -612,22 +572,13 @@ index 2fac64d..e8cec71 100644
 +        device.join().expect("device thread");
 +    }
 +
-+    #[tokio::test]
-+    async fn fpga_bitstream_load_is_refused_over_tcp_before_connecting() {
-+        // Port 9 on localhost is not listening; a connect attempt would fail
-+        // with a different message, so this proves the check runs first.
-+        let err = load_fpga_bitstream_raw("tcp:127.0.0.1:9", 115200, &[1, 2, 3])
-+            .await
-+            .err();
-+        assert!(err.expect("refusal").to_string().contains("only allowed over USB"));
-+    }
  }
 diff --git a/src-tauri/src/probe/transport.rs b/src-tauri/src/probe/transport.rs
 new file mode 100644
-index 0000000..98377b7
+index 0000000..9c4c0db
 --- /dev/null
 +++ b/src-tauri/src/probe/transport.rs
-@@ -0,0 +1,481 @@
+@@ -0,0 +1,583 @@
 +//! Transport selection for direct NG access: USB serial or `tcp:<host>:<port>`.
 +//!
 +//! The PM5 BWM serves the same NG protocol over Wi-Fi (TCP, default port 18888)
@@ -637,22 +588,24 @@ index 0000000..98377b7
 +//! direct NG queries in `probe::ng_protocol` cannot disagree about it.
 +
 +use std::io::{Read, Write};
-+use std::net::{TcpStream, ToSocketAddrs};
++use std::collections::HashMap;
++use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 +use std::path::PathBuf;
-+use std::sync::LazyLock;
-+use std::time::Duration;
++use std::sync::{LazyLock, Mutex};
++use std::time::{Duration, Instant};
 +
 +use regex::Regex;
 +
 +use crate::error::AppError;
 +
 +/// USB serial port names the GUI accepts: COM1-COM256+ (Windows),
-+/// /dev/ttyACM0-99 and /dev/ttyUSB0-99 (Linux), /dev/tty.usbmodem* (macOS).
++/// /dev/ttyACM0-99 and /dev/ttyUSB0-99 (Linux), /dev/tty.usbmodem* and
++/// /dev/cu.usbmodem* (macOS; port enumeration returns both).
 +///
 +/// The allow-list doubles as argument validation: the port ends up in the
 +/// argv of a spawned `proxmark3`, so nothing outside it may pass.
 +static SERIAL_PORT_RE: LazyLock<Regex> = LazyLock::new(|| {
-+    Regex::new(r"^(COM[1-9]\d*|/dev/tty(ACM|USB)\d{1,2}|/dev/tty\.usbmodem\w+)$")
++    Regex::new(r"^(COM[1-9]\d*|/dev/tty(ACM|USB)\d{1,2}|/dev/(tty|cu)\.usbmodem\w+)$")
 +        .expect("bad port regex")
 +});
 +
@@ -678,6 +631,12 @@ index 0000000..98377b7
 +/// A powered-off BWM drops the SYN instead of refusing it, so without this the
 +/// full (tripled) detect timeout would be spent on every scan.
 +pub const REACHABILITY_TIMEOUT: Duration = Duration::from_millis(1500);
++
++/// Extra time the reachability check allows for resolving a host name. On
++/// macOS `getaddrinfo` for an mDNS name such as `Proxmark5.local` took 4-5 s
++/// on a reachable BWM, so a bound of only twice `REACHABILITY_TIMEOUT` made
++/// every `.local` candidate look unreachable. IPv4 literals do not get it.
++pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(6);
 +
 +/// What a port string refers to.
 +#[derive(Debug, Clone, PartialEq, Eq)]
@@ -742,6 +701,15 @@ index 0000000..98377b7
 +/// Whether `port` is a network endpoint.
 +pub fn is_network_port(port: &str) -> bool {
 +    matches!(classify_port(port), Some(PortKind::Tcp { .. }))
++}
++
++/// Whether reaching a `tcp:` port needs a name lookup first (its host is not
++/// an IPv4 literal). False for USB ports.
++pub fn needs_name_resolution(port: &str) -> bool {
++    match parse_tcp_port(port) {
++        Some((host, _)) => host.parse::<std::net::Ipv4Addr>().is_err(),
++        None => false,
++    }
 +}
 +
 +/// Refuse operations that must only run over USB.
@@ -854,10 +822,63 @@ index 0000000..98377b7
 +    let Some((host, number)) = parse_tcp_port(port) else {
 +        return true;
 +    };
-+    let Ok(mut addrs) = (host.as_str(), number).to_socket_addrs() else {
++    let Ok(addrs) = resolve(&host, number) else {
 +        return false;
 +    };
-+    addrs.any(|addr| TcpStream::connect_timeout(&addr, timeout).is_ok())
++    let ok = addrs
++        .iter()
++        .any(|addr| TcpStream::connect_timeout(addr, timeout).is_ok());
++    if !ok {
++        forget_resolution(&host, number);
++    }
++    ok
++}
++
++/// How long a resolved address is reused. The panels poll every few seconds
++/// and each poll opens a new connection; on macOS a lookup of an mDNS name
++/// took 4-5 s, longer than the poll interval, so without the cache the BWM
++/// panel discarded every answer as stale and never showed one.
++const RESOLVE_CACHE_TTL: Duration = Duration::from_secs(60);
++
++static RESOLVE_CACHE: LazyLock<Mutex<HashMap<(String, u16), (Vec<SocketAddr>, Instant)>>> =
++    LazyLock::new(|| Mutex::new(HashMap::new()));
++
++fn cache_key(host: &str, port: u16) -> (String, u16) {
++    (host.to_ascii_lowercase(), port)
++}
++
++/// Resolve `host:port`, reusing a recent answer. IPv4 literals skip the cache.
++fn resolve(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
++    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
++        return Ok(vec![SocketAddr::from((ip, port))]);
++    }
++    let key = cache_key(host, port);
++    if let Ok(cache) = RESOLVE_CACHE.lock() {
++        if let Some((addrs, at)) = cache.get(&key) {
++            if at.elapsed() < RESOLVE_CACHE_TTL {
++                return Ok(addrs.clone());
++            }
++        }
++    }
++    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
++    if addrs.is_empty() {
++        return Err(std::io::Error::new(
++            std::io::ErrorKind::NotFound,
++            "no address found",
++        ));
++    }
++    if let Ok(mut cache) = RESOLVE_CACHE.lock() {
++        cache.insert(key, (addrs.clone(), Instant::now()));
++    }
++    Ok(addrs)
++}
++
++/// Drop a cached answer after a failed connection: the device may have a new
++/// address (DHCP), so the next attempt looks the name up again.
++fn forget_resolution(host: &str, port: u16) {
++    if let Ok(mut cache) = RESOLVE_CACHE.lock() {
++        cache.remove(&cache_key(host, port));
++    }
 +}
 +
 +/// A byte stream carrying NG frames, independent of what is behind it.
@@ -881,12 +902,14 @@ index 0000000..98377b7
 +            let fail = |e: &dyn std::fmt::Display| {
 +                AppError::CommandFailed(format!("Failed to connect to {host}:{number}: {e}"))
 +            };
-+            let addr = (host.as_str(), number)
-+                .to_socket_addrs()
++            let addr = *resolve(&host, number)
 +                .map_err(|e| fail(&e))?
-+                .next()
++                .first()
 +                .ok_or_else(|| fail(&"no address found"))?;
-+            let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| fail(&e))?;
++            let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| {
++                forget_resolution(&host, number);
++                fail(&e)
++            })?;
 +            stream.set_read_timeout(Some(timeout)).map_err(|e| fail(&e))?;
 +            stream.set_write_timeout(Some(timeout)).map_err(|e| fail(&e))?;
 +            // NG frames are small request/response pairs; Nagle would delay them.
@@ -918,6 +941,7 @@ index 0000000..98377b7
 +            "/dev/ttyACM0",
 +            "/dev/ttyUSB12",
 +            "/dev/tty.usbmodemiceman1",
++            "/dev/cu.usbmodem1101",
 +        ] {
 +            assert_eq!(classify_port(p), Some(PortKind::Serial), "{p}");
 +        }
@@ -1092,6 +1116,35 @@ index 0000000..98377b7
 +            ]
 +        );
 +        assert!(merge_tcp_port_sources(None, None).is_empty());
++    }
++
++    #[test]
++    fn resolution_is_cached_and_forgotten() {
++        let first = resolve("localhost", 18888).expect("resolve localhost");
++        assert!(RESOLVE_CACHE
++            .lock()
++            .unwrap()
++            .contains_key(&cache_key("LOCALHOST", 18888)));
++        assert_eq!(resolve("LocalHost", 18888).unwrap(), first);
++        forget_resolution("localhost", 18888);
++        assert!(!RESOLVE_CACHE
++            .lock()
++            .unwrap()
++            .contains_key(&cache_key("localhost", 18888)));
++        // IPv4 literals are never cached.
++        resolve("127.0.0.1", 18888).unwrap();
++        assert!(!RESOLVE_CACHE
++            .lock()
++            .unwrap()
++            .contains_key(&cache_key("127.0.0.1", 18888)));
++    }
++
++    #[test]
++    fn only_host_names_need_resolution() {
++        assert!(needs_name_resolution("tcp:Proxmark5.local:18888"));
++        assert!(!needs_name_resolution("tcp:192.168.194.171:18888"));
++        assert!(!needs_name_resolution("/dev/cu.usbmodem1101"));
++        assert!(!needs_name_resolution("COM3"));
 +    }
 +
 +    #[test]

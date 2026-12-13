@@ -1,8 +1,615 @@
+diff --git a/src-tauri/src/commands/dump.rs b/src-tauri/src/commands/dump.rs
+index 75861b9..ea7f5c1 100644
+--- a/src-tauri/src/commands/dump.rs
++++ b/src-tauri/src/commands/dump.rs
+@@ -77,7 +77,8 @@ pub struct DumpFileEntry {
+ /// Order: executable dir first (where PM3 writes dumps in portable builds),
+ /// then `.proxmark3/` (PM3's own config/data dir).
+ fn dump_search_dirs(app: &AppHandle) -> Vec<PathBuf> {
+-    let mut dirs = Vec::new();
++    // Where the client is started and so writes its dumps.
++    let mut dirs = vec![crate::pm3::connection::get_dumps_dir()];
+ 
+     if let Ok(exe_path) = std::env::current_exe() {
+         if let Some(parent) = exe_path.parent() {
+diff --git a/src-tauri/src/commands/firmware.rs b/src-tauri/src/commands/firmware.rs
+index 3386ae6..004da70 100644
+--- a/src-tauri/src/commands/firmware.rs
++++ b/src-tauri/src/commands/firmware.rs
+@@ -73,7 +73,7 @@ const VALID_VARIANTS: &[&str] = &[
+ ];
+ 
+ static PORT_RE: LazyLock<Regex> = LazyLock::new(|| {
+-    Regex::new(r"^(COM[1-9]\d*|/dev/tty(ACM|USB)\d{1,2}|/dev/tty\.usbmodem\w+)$")
++    Regex::new(r"^(COM[1-9]\d*|/dev/tty(ACM|USB)\d{1,2}|/dev/(tty|cu)\.usbmodem\w+)$")
+         .expect("bad port regex")
+ });
+ 
+diff --git a/src-tauri/src/commands/pm5.rs b/src-tauri/src/commands/pm5.rs
+index b2ddeb6..d195985 100644
+--- a/src-tauri/src/commands/pm5.rs
++++ b/src-tauri/src/commands/pm5.rs
+@@ -2,17 +2,22 @@ use crate::flasher;
+ use crate::pm3::connection::ManagedPm5Session;
+ use crate::pm5::bwm::{parse_battery_status, BwmBatteryStatus};
+ use crate::pm5::cep::{parse_cep_status, CepStatus};
+-use crate::pm5::fpga::{parse_fpga_status, FpgaStatus};
+-use crate::pm5::hardware::{parse_antenna_status, parse_factory_info, AntennaStatus, FactoryInfo};
+-use crate::pm5::rgb_power::{parse_power_status, parse_rgb_status, PowerStatus, RgbStatus};
++use crate::pm5::fpga::FpgaStatus;
++use crate::pm5::hardware::{parse_factory_info, AntennaStatus, FactoryInfo};
++use crate::pm5::rgb_power::{PowerStatus, RgbStatus};
+ use crate::pm5::update_pipeline::{self, UpdateCheckResult};
+ use crate::probe::ng_protocol;
+ use tauri::{AppHandle, State};
+ 
++/// Message for PM5 panels whose command the firmware does not implement.
++/// The opcodes upstream used for these collide with real, unrelated firmware
++/// commands (0x0170 CMD_ANT_CONTROL_WRITE, 0x0180 CMD_PM5_POWERSAVE,
++/// 0x0501 CMD_FPGA_BITSTREAM_CONFIG_START), so nothing is sent.
++fn not_in_firmware(what: &str, hint: &str) -> String {
++    format!("{what} is not available: the PM5 firmware has no command for it. {hint}")
++}
++
+ /// Query PM5 BWM battery telemetry (CMD_PM5_BWM_GET_BATTERY, opcode 0x0184).
+-///
+-/// Sends the NG command directly over serial, parses the payload with
+-/// `pm5::bwm::parse_battery_status`, and returns the structured status.
+ #[tauri::command]
+ pub async fn get_bwm_battery_status(port: String) -> Result<BwmBatteryStatus, String> {
+     let raw = ng_protocol::query_bwm_battery_raw(&port, 115200)
+@@ -20,10 +25,11 @@ pub async fn get_bwm_battery_status(port: String) -> Result<BwmBatteryStatus, St
+         .map_err(|e| e.to_string())?;
+ 
+     parse_battery_status(&raw).ok_or_else(|| {
+-        format!(
+-            "Failed to parse BWM battery telemetry: payload too short ({} bytes)",
+-            raw.len()
+-        )
++        if raw.len() >= 2 && (raw[0] == 0 || raw[1] == 0) {
++            "No BWM battery data: no BWM fitted or the fuel gauge did not answer".to_string()
++        } else {
++            format!("Failed to parse BWM battery telemetry ({} bytes)", raw.len())
++        }
+     })
+ }
+ 
+@@ -45,40 +51,24 @@ pub async fn get_cep_status(port: String) -> Result<CepStatus, String> {
+     })
+ }
+ 
+-/// Query PM5 FPGA management status (CMD_FPGA_STATUS, opcode 0x0501).
+-///
+-/// Sends the NG command directly over serial, parses the payload with
+-/// `pm5::fpga::parse_fpga_status`, and returns the structured status.
++/// FPGA status: the firmware has no status query. `hw version` reports the
++/// FPGA usercode.
+ #[tauri::command]
+ pub async fn get_fpga_status(port: String) -> Result<FpgaStatus, String> {
+-    let raw = ng_protocol::query_fpga_status_raw(&port, 115200)
+-        .await
+-        .map_err(|e| e.to_string())?;
+-
+-    parse_fpga_status(&raw).ok_or_else(|| {
+-        format!(
+-            "Failed to parse FPGA status: payload too short ({} bytes)",
+-            raw.len()
+-        )
+-    })
++    let _ = port;
++    Err(not_in_firmware("FPGA status", "Run `hw version` to see the FPGA usercode."))
+ }
+ 
+-/// Query PM5 RGB LED status (CMD_PM5_RGB_GET_STATUS, opcode 0x0182).
++/// RGB LED status: the firmware can only set the colour (CMD_PM5_RGB_SET).
+ #[tauri::command]
+ pub async fn get_rgb_status(port: String) -> Result<RgbStatus, String> {
+-    let raw = ng_protocol::query_rgb_status_raw(&port, 115200)
+-        .await
+-        .map_err(|e| e.to_string())?;
+-
+-    parse_rgb_status(&raw).ok_or_else(|| {
+-        format!(
+-            "Failed to parse RGB status: payload too short ({} bytes)",
+-            raw.len()
+-        )
+-    })
++    let _ = port;
++    Err(not_in_firmware("Reading the RGB LED state", "Setting a colour works."))
+ }
+ 
+-/// Set PM5 RGB LED color/mode/brightness (CMD_PM5_RGB_SET_COLOR, opcode 0x0180).
++/// Set the PM5 antenna RGB LED colour (CMD_PM5_RGB_SET, opcode 0x0178,
++/// payload r, g, b). The firmware has no modes; brightness (0-100) scales the
++/// colour. All zero hands the LED back to the firmware's power indicator.
+ #[tauri::command]
+ pub async fn set_rgb_config(
+     port: String,
+@@ -88,47 +78,29 @@ pub async fn set_rgb_config(
+     mode: u8,
+     brightness: u8,
+ ) -> Result<(), String> {
+-    let payload = [red, green, blue, mode, brightness];
++    let _ = mode;
++    let scale = |c: u8| ((c as u16 * brightness.min(100) as u16) / 100) as u8;
++    let payload = [scale(red), scale(green), scale(blue)];
+     ng_protocol::send_rgb_command_raw(&port, 115200, &payload)
+         .await
+         .map_err(|e| e.to_string())
+ }
+ 
+-/// Query PM5 power rail telemetry (CMD_PM5_POWER_GET_STATUS, opcode 0x0170).
++/// Power rail telemetry: not implemented by the firmware.
+ #[tauri::command]
+ pub async fn get_power_status(port: String) -> Result<PowerStatus, String> {
+-    let raw = ng_protocol::query_power_status_raw(&port, 115200)
+-        .await
+-        .map_err(|e| e.to_string())?;
+-
+-    parse_power_status(&raw).ok_or_else(|| {
+-        format!(
+-            "Failed to parse power status: payload too short ({} bytes)",
+-            raw.len()
+-        )
+-    })
++    let _ = port;
++    Err(not_in_firmware("Power rail telemetry", "Battery data is on the BWM tab."))
+ }
+ 
+-/// Enable/disable a PM5 power rail (CMD_PM5_POWER_SET_RAIL, opcode 0x0171).
+-/// `rail` accepts "v33" or "v50".
++/// Switching power rails: not implemented by the firmware.
+ #[tauri::command]
+ pub async fn set_power_rail(port: String, rail: String, enabled: bool) -> Result<(), String> {
+-    let rail_byte = match rail.as_str() {
+-        "v33" | "3v3" => 0x00,
+-        "v50" | "5v0" => 0x01,
+-        other => {
+-            return Err(format!(
+-                "Invalid power rail '{other}': expected 'v33'/'3v3' or 'v50'/'5v0'"
+-            ))
+-        }
+-    };
+-    let payload = [rail_byte, if enabled { 0x01 } else { 0x00 }];
+-    ng_protocol::send_power_command_raw(&port, 115200, &payload)
+-        .await
+-        .map_err(|e| e.to_string())
++    let _ = (port, rail, enabled);
++    Err(not_in_firmware("Switching power rails", ""))
+ }
+ 
+-/// Query PM5 factory production info (CMD_PM5_GET_FACTORY_INFO, opcode 0x0160).
++/// Query PM5 factory info (CMD_EEPROM_FACTORY_INFO_READ, opcode 0x0172).
+ #[tauri::command]
+ pub async fn get_factory_info(port: String) -> Result<FactoryInfo, String> {
+     let raw = ng_protocol::query_factory_info_raw(&port, 115200)
+@@ -137,25 +109,18 @@ pub async fn get_factory_info(port: String) -> Result<FactoryInfo, String> {
+ 
+     parse_factory_info(&raw).ok_or_else(|| {
+         format!(
+-            "Failed to parse factory info: payload too short ({} bytes)",
++            "No factory info stored on this device ({} bytes read)",
+             raw.len()
+         )
+     })
+ }
+ 
+-/// Query PM5 antenna tuning/telemetry status (CMD_PM5_ANTENNA_GET_STATUS, opcode 0x0162).
++/// Antenna telemetry: the firmware only exposes raw antenna switch registers
++/// (CMD_ANT_CONTROL_*); tuning values come from `hf tune` / `lf tune`.
+ #[tauri::command]
+ pub async fn get_antenna_status(port: String) -> Result<AntennaStatus, String> {
+-    let raw = ng_protocol::query_antenna_status_raw(&port, 115200)
+-        .await
+-        .map_err(|e| e.to_string())?;
+-
+-    parse_antenna_status(&raw).ok_or_else(|| {
+-        format!(
+-            "Failed to parse antenna status: payload too short ({} bytes)",
+-            raw.len()
+-        )
+-    })
++    let _ = port;
++    Err(not_in_firmware("Antenna telemetry", "Use `hf tune` or `lf tune`."))
+ }
+ 
+ /// Run the complete PM5 provisioning pipeline (bootloader -> MCU flash -> FPGA -> verify).
+diff --git a/src-tauri/src/flasher/pm5_provision.rs b/src-tauri/src/flasher/pm5_provision.rs
+index fc20dee..14471a0 100644
+--- a/src-tauri/src/flasher/pm5_provision.rs
++++ b/src-tauri/src/flasher/pm5_provision.rs
+@@ -8,7 +8,6 @@ use tokio::time::sleep;
+ use crate::error::AppError;
+ use crate::flasher::client_flasher;
+ use crate::pm5::bwm::parse_battery_status;
+-use crate::pm5::fpga::parse_fpga_status;
+ use crate::probe::ng_protocol;
+ 
+ #[derive(Debug, Clone, Serialize)]
+@@ -149,7 +148,7 @@ pub async fn pm5_provision(app: &AppHandle, port: &str, variant: &str) -> Result
+ 
+     // Stage 4: Verification
+     emit(app, "verify", 85, "[4/4] Verifying BWM & FPGA");
+-    let verification = verify_pm5_state(port).await?;
++    let verification = verify_pm5_state(app, port, &variant).await?;
+     emit(app, "verify", 100, verification.clone());
+ 
+     Ok(verification)
+@@ -184,73 +183,56 @@ async fn flash_mcu(
+     }
+ }
+ 
+-/// Locate a PM5 FPGA bitstream shipped alongside the firmware.
+-fn find_fpga_bitstream(app: &AppHandle) -> Option<PathBuf> {
+-    let mut dirs: Vec<PathBuf> = Vec::new();
+-    if let Ok(res) = app.path().resource_dir() {
+-        dirs.push(res.join("firmware").join("pm5").join("bwm"));
+-        dirs.push(res.join("firmware").join("pm5"));
+-        dirs.push(res.join("firmware"));
+-    }
+-    let names = ["fpga_bitstream.bin", "fpga.bin", "bitstream.bin"];
+-    for dir in dirs {
+-        for name in names {
+-            let candidate = dir.join(name);
+-            if candidate.is_file() {
+-                return Some(candidate);
+-            }
+-        }
+-    }
+-    None
+-}
+-
+-/// Load the FPGA bitstream via the concrete CMD_FPGA_BITSTREAM_LOAD NG frame
+-/// (Plan Section 8.1 / 12) instead of guessing client CLI strings.
++/// Write the FPGA image to the PM5's FPGA flash through the client, which runs
++/// the firmware's CMD_FPGA_BITSTREAM_CONFIG_START/WRITE/FINISH sequence in
++/// chunks and checks the image's SHA-512. `fpga_pm5` is the image in the
++/// client's resources, built from the same source as the firmware.
++/// Current clients call this `pm5 fpga upgrade`; older ones `hw fpga config`.
+ async fn load_fpga_bitstream(app: &AppHandle, port: &str) -> String {
+-    match find_fpga_bitstream(app) {
+-        Some(path) => {
+-            let bytes = match std::fs::read(&path) {
+-                Ok(b) => b,
+-                Err(e) => {
+-                    return format!(
+-                        "FPGA bitstream load skipped: failed to read {}: {e}",
+-                        path.display()
+-                    );
++    let attempts = [
++        ("pm5 fpga upgrade -f fpga_pm5", "FPGA firmware upgrade"),
++        ("hw fpga config -f fpga_pm5", "FPGA configuration"),
++    ];
++    let mut last = String::new();
++    for (cmd, marker) in attempts {
++        emit(app, "fpga", 70, format!("Writing FPGA image via `{cmd}`"));
++        match crate::pm3::connection::run_command(app, port, cmd).await {
++            Ok(out) => {
++                if out.lines().any(|l| l.contains(marker) && l.contains("successful")) {
++                    return "FPGA image written.".to_string();
+                 }
+-            };
+-            emit(
+-                app,
+-                "fpga",
+-                70,
+-                format!(
+-                    "Loading FPGA bitstream ({} bytes) via CMD_FPGA_BITSTREAM_LOAD",
+-                    bytes.len()
+-                ),
+-            );
+-            match ng_protocol::load_fpga_bitstream_raw(port, 115200, &bytes).await {
+-                Ok(_) => format!(
+-                    "FPGA bitstream loaded via NG frame ({} bytes).",
+-                    bytes.len()
+-                ),
+-                Err(e) => format!(
+-                    "FPGA bitstream load failed: {e}. Verification will confirm FPGA state."
+-                ),
++                last = out
++                    .lines()
++                    .rev()
++                    .find(|l| !l.trim().is_empty())
++                    .unwrap_or("")
++                    .to_string();
++                // Only a client that does not know the command at all may be
++                // retried with the old name. Any output that mentions the FPGA
++                // means the command ran, so a write may have started: never
++                // start a second write.
++                if !may_have_written_fpga(&out) {
++                    continue;
++                }
++                break;
++            }
++            // Timed out or killed: the write may have started. Don't retry.
++            Err(e) => {
++                last = e.to_string();
++                break;
+             }
+-        }
+-        None => {
+-            emit(
+-                app,
+-                "fpga",
+-                70,
+-                "No FPGA bitstream file found in the firmware directory.",
+-            );
+-            "FPGA bitstream load skipped: no bitstream file found. Verification will confirm FPGA state."
+-                .to_string()
+         }
+     }
++    format!("FPGA image write did not report success ({last}). Verification will confirm FPGA state.")
+ }
+ 
+-async fn verify_pm5_state(port: &str) -> Result<String, AppError> {
++/// True unless the client's output shows it did not know the FPGA command at
++/// all (an unknown command only prints the command table, which names no FPGA).
++fn may_have_written_fpga(out: &str) -> bool {
++    out.to_ascii_lowercase().contains("fpga")
++}
++
++async fn verify_pm5_state(app: &AppHandle, port: &str, variant: &str) -> Result<String, AppError> {
+     // Allow a longer settle time after flash/bitstream operations.
+     // PM5 BWM needs time for battery management circuit to initialize.
+     sleep(Duration::from_secs(6)).await;
+@@ -260,25 +242,22 @@ async fn verify_pm5_state(port: &str) -> Result<String, AppError> {
+     let mut bwm_ok = false;
+     let mut bwm_detail = "unknown".to_string();
+ 
+-    // Verify FPGA status (bitstream loaded)
++    // Verify the FPGA: `hw version` prints its usercode and marks it
++    // "outdated" when it does not match the client's image.
+     for attempt in 1..=3 {
+-        match ng_protocol::query_fpga_status_raw(port, 115200).await {
+-            Ok(raw) => {
+-                if let Some(status) = parse_fpga_status(&raw) {
+-                    fpga_ok = status.bitstream_loaded;
+-                    fpga_detail = format!(
+-                        "bitstream_loaded={}, version='{}'",
+-                        status.bitstream_loaded, status.fpga_version
+-                    );
++        match crate::pm3::connection::run_command(app, port, "hw version").await {
++            Ok(out) => match out.lines().find(|l| l.contains("Usercode...")) {
++                Some(line) => {
++                    fpga_detail = line.trim().to_string();
++                    fpga_ok = line.contains("0x") && !line.contains("outdated");
+                     if fpga_ok {
+                         break;
+                     }
+-                } else {
+-                    fpga_detail = format!("unparseable payload ({} bytes)", raw.len());
+                 }
+-            }
++                None => fpga_detail = "no FPGA usercode in `hw version`".to_string(),
++            },
+             Err(e) => {
+-                fpga_detail = format!("query failed (attempt {attempt}/3): {e}");
++                fpga_detail = format!("`hw version` failed (attempt {attempt}/3): {e}");
+             }
+         }
+         if attempt < 3 {
+@@ -286,8 +265,17 @@ async fn verify_pm5_state(port: &str) -> Result<String, AppError> {
+         }
+     }
+ 
++    // The standard variant has no BWM, so there is no battery to check.
++    if variant != "bwm" {
++        bwm_ok = true;
++        bwm_detail = "not fitted (standard variant)".to_string();
++    }
++
+     // Verify BWM telemetry operational
+     for attempt in 1..=3 {
++        if bwm_ok {
++            break;
++        }
+         match ng_protocol::query_bwm_battery_raw(port, 115200).await {
+             Ok(raw) => {
+                 if let Some(status) = parse_battery_status(&raw) {
+@@ -330,3 +318,17 @@ async fn verify_pm5_state(port: &str) -> Result<String, AppError> {
+         )))
+     }
+ }
++
++#[cfg(test)]
++mod fpga_fallback_tests {
++    use super::may_have_written_fpga;
++
++    #[test]
++    fn fallback_only_for_unknown_command() {
++        // Old client, `pm5` unknown: only the top-level command table.
++        assert!(!may_have_written_fpga("[=] help             This help\n[=] hw               { Hardware commands... }\n"));
++        // New client that ran and failed: no second write.
++        assert!(may_have_written_fpga("[=] FPGA upgrade: sending 4096 bytes\n[!!] Error\n"));
++        assert!(may_have_written_fpga("[!] fpga image hash mismatch\n"));
++    }
++}
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index 33fc1e0..b616879 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -80,6 +80,42 @@ pub fn run() {
+                 .path()
+                 .app_data_dir()
+                 .expect("failed to resolve app data dir");
++            // Outside Windows the card history follows the XDG Base Directory
++            // spec on Linux and macOS alike: $XDG_DATA_HOME/phos5gui. A
++            // database left in Tauri's app data dir by an earlier version is
++            // moved over once, and the old directory is removed if empty.
++            //
++            // Known exception (2026-12-12): on macOS the system WebView
++            // (WKWebView) keeps its own data in ~/Library/WebKit/<identifier>
++            // and ~/Library/Caches/<identifier>. WebKit on macOS cannot be
++            // pointed at another directory (Tauri's data_directory is not
++            // supported there), so this is forced by the OS. On Linux
++            // WebKitGTK already uses $XDG_DATA_HOME and $XDG_CACHE_HOME.
++            #[cfg(not(target_os = "windows"))]
++            let data_dir = match logging::data_dir() {
++                Some(xdg) => {
++                    let xdg = xdg.join("phos5gui");
++                    let new_db = xdg.join("phosphor.db");
++                    let old_db = data_dir.join("phosphor.db");
++                    if !new_db.exists() && old_db.is_file() && std::fs::create_dir_all(&xdg).is_ok() {
++                        for suffix in ["", "-wal", "-shm"] {
++                            let name = format!("phosphor.db{suffix}");
++                            let from = data_dir.join(&name);
++                            let to = xdg.join(&name);
++                            if from.is_file() && std::fs::rename(&from, &to).is_err() {
++                                // Different filesystem: copy, then remove the original.
++                                if std::fs::copy(&from, &to).is_ok() {
++                                    let _ = std::fs::remove_file(&from);
++                                }
++                            }
++                        }
++                        // Only succeeds when nothing else is left in it.
++                        let _ = std::fs::remove_dir(&data_dir);
++                    }
++                    xdg
++                }
++                None => data_dir,
++            };
+             let database = db::Database::open(data_dir).expect("failed to open database");
+             app.manage(database);
+             app.manage(Mutex::new(WizardMachine::new()));
+diff --git a/src-tauri/src/logging.rs b/src-tauri/src/logging.rs
+index e402c47..29a54d8 100644
+--- a/src-tauri/src/logging.rs
++++ b/src-tauri/src/logging.rs
+@@ -66,7 +66,20 @@ static HANDLE: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
+ fn resolve_log_dir() -> (PathBuf, &'static str) {
+     if let Ok(dir) = std::env::var("PHOSPHOR_LOG_DIR") {
+         if !dir.is_empty() {
+-            return (PathBuf::from(dir), "PHOSPHOR_LOG_DIR");
++            let dir = PathBuf::from(dir);
++            let _ = std::fs::create_dir_all(&dir);
++            return (dir, "PHOSPHOR_LOG_DIR");
++        }
++    }
++
++    // On macOS and Linux logs are state: always $XDG_STATE_HOME/phos5gui/logs,
++    // even when the app bundle is writable (Home Manager copies .app bundles
++    // into ~/Applications, which made Contents/MacOS/logs win).
++    #[cfg(unix)]
++    if let Some(state) = state_dir() {
++        let candidate = state.join("phos5gui").join("logs");
++        if std::fs::create_dir_all(&candidate).is_ok() {
++            return (candidate, "XDG state directory");
+         }
+     }
+ 
+@@ -90,11 +103,44 @@ fn resolve_log_dir() -> (PathBuf, &'static str) {
+         }
+     }
+ 
++    // Read-only install (Nix store) started without PHOSPHOR_LOG_DIR.
++    if let Some(state) = state_dir() {
++        let candidate = state.join("phos5gui").join("logs");
++        if std::fs::create_dir_all(&candidate).is_ok() {
++            return (candidate, "XDG state directory");
++        }
++    }
++
+     let candidate = std::env::temp_dir().join("phosphor-logs");
+     let _ = std::fs::create_dir_all(&candidate);
+     (candidate, "system temp (no writable location found)")
+ }
+ 
++/// An XDG base directory: `$<var>` if it is an absolute path, else
++/// `$HOME/<fallback>`. An empty or relative value is ignored, as the XDG Base
++/// Directory spec requires.
++fn xdg_dir(var: &str, fallback: &[&str]) -> Option<PathBuf> {
++    std::env::var_os(var)
++        .map(PathBuf::from)
++        .filter(|p| p.is_absolute())
++        .or_else(|| {
++            std::env::var_os("HOME")
++                .map(PathBuf::from)
++                .filter(|p| p.is_absolute())
++                .map(|h| fallback.iter().fold(h, |p, c| p.join(c)))
++        })
++}
++
++/// `$XDG_STATE_HOME`, else `~/.local/state`.
++pub fn state_dir() -> Option<PathBuf> {
++    xdg_dir("XDG_STATE_HOME", &[".local", "state"])
++}
++
++/// `$XDG_DATA_HOME`, else `~/.local/share`.
++pub fn data_dir() -> Option<PathBuf> {
++    xdg_dir("XDG_DATA_HOME", &[".local", "share"])
++}
++
+ /// Describe a file on disk well enough to identify which build it is.
+ fn describe_file(path: &std::path::Path) -> String {
+     match std::fs::metadata(path) {
+@@ -120,14 +166,22 @@ fn describe_file(path: &std::path::Path) -> String {
+ 
+ /// Locate the PM3 client the app would use, for the environment header.
+ fn find_client_binary() -> Option<PathBuf> {
++    let exe_name = if cfg!(target_os = "windows") {
++        "proxmark3.exe"
++    } else {
++        "proxmark3"
++    };
+     let mut candidates: Vec<PathBuf> = Vec::new();
+     if let Ok(exe) = std::env::current_exe() {
+         if let Some(parent) = exe.parent() {
+-            candidates.push(parent.join("proxmark3.exe"));
++            candidates.push(parent.join(exe_name));
+         }
+     }
+-    candidates.push(PathBuf::from("proxmark3.exe"));
+-    candidates.into_iter().find(|p| p.is_file() || p.exists())
++    // Then PATH, as the spawn itself would.
++    if let Some(path) = std::env::var_os("PATH") {
++        candidates.extend(std::env::split_paths(&path).map(|d| d.join(exe_name)));
++    }
++    candidates.into_iter().find(|p| p.is_file())
+ }
+ 
+ /// Create the session log and write the environment header.
+diff --git a/src-tauri/src/main.rs b/src-tauri/src/main.rs
+index 370bd81..e34d603 100644
+--- a/src-tauri/src/main.rs
++++ b/src-tauri/src/main.rs
+@@ -2,5 +2,19 @@
+ #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+ 
+ fn main() {
++    // The PM3 client sits next to the executable in a read-only install
++    // (Nix: the .app's Contents/MacOS). Started from Finder or Spotlight the
++    // process has no PATH to it, and device detection spawns `proxmark3` by
++    // name, so put the executable's directory first on PATH.
++    #[cfg(not(target_os = "windows"))]
++    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
++        let mut paths = vec![dir];
++        if let Some(old) = std::env::var_os("PATH") {
++            paths.extend(std::env::split_paths(&old));
++        }
++        if let Ok(joined) = std::env::join_paths(paths) {
++            std::env::set_var("PATH", joined);
++        }
++    }
+     phosphor_lib::run()
+ }
 diff --git a/src-tauri/src/pm3/connection.rs b/src-tauri/src/pm3/connection.rs
-index 02e26f5..b4f0221 100644
+index 02e26f5..ff00640 100644
 --- a/src-tauri/src/pm3/connection.rs
 +++ b/src-tauri/src/pm3/connection.rs
-@@ -338,7 +338,7 @@ async fn execute_pm3(
+@@ -160,9 +160,10 @@ fn pm3_scope_names() -> Vec<&'static str> {
+ 
+ /// Validates that a port string matches expected serial port patterns.
+ /// Accepts COM1-COM256+ (Windows), /dev/ttyACM0-99, /dev/ttyUSB0-99 (Linux),
+-/// and /dev/tty.usbmodem* (macOS).
++/// and /dev/tty.usbmodem* or /dev/cu.usbmodem* (macOS; port enumeration
++/// returns both, and detection may pick either).
+ static PORT_RE: LazyLock<Regex> = LazyLock::new(|| {
+-    Regex::new(r"^(COM[1-9]\d*|/dev/tty(ACM|USB)\d{1,2}|/dev/tty\.usbmodem\w+)$")
++    Regex::new(r"^(COM[1-9]\d*|/dev/tty(ACM|USB)\d{1,2}|/dev/(tty|cu)\.usbmodem\w+)$")
+         .expect("bad port regex")
+ });
+ 
+@@ -338,7 +339,7 @@ async fn execute_pm3(
              .shell()
              .command(scope_name)
              .args(["-p", port, "-f", "-c", cmd])
@@ -11,7 +618,18 @@ index 02e26f5..b4f0221 100644
              .output();
  
          // Note: When the timeout fires and the future is dropped, Tauri's shell plugin
-@@ -1932,7 +1932,7 @@ async fn run_binary_direct(
+@@ -723,6 +724,10 @@ fn is_long_running(cmd: &str) -> bool {
+         "hf mfdes bruteaid",
+         "hf mfdes bruteisofid",
+         "hf mfdes brutedamslot",
++        // Writing the PM5 FPGA flash takes longer than the 30s default; a
++        // timeout mid-write must not happen.
++        "pm5 fpga upgrade",
++        "hw fpga config",
+     ];
+     LONG.iter().any(|l| {
+         // Require the match to end at a boundary so "lf t55xx chk" does not
+@@ -1932,7 +1937,7 @@ async fn run_binary_direct(
  
      #[cfg(not(target_os = "windows"))]
      {
@@ -20,7 +638,16 @@ index 02e26f5..b4f0221 100644
          command.args(&["-p", port, "-f", "-c", cmd]);
          // See the Windows branch above: without this a timed-out PM3 child is
          // orphaned and keeps holding the serial port.
-@@ -2586,6 +2586,13 @@ dump             Dump MIFARE Classic tag to binary file\n";
+@@ -2563,6 +2568,8 @@ dump             Dump MIFARE Classic tag to binary file\n";
+             // same command with a 3600s budget.
+             "hf mf autopwn",
+             "hf mf autopwn -f default",
++            "pm5 fpga upgrade -f fpga_pm5",
++            "hw fpga config -f fpga_pm5",
+         ] {
+             assert!(is_long_running(cmd), "{} should use the long timeout", cmd);
+         }
+@@ -2586,11 +2593,36 @@ dump             Dump MIFARE Classic tag to binary file\n";
  }
  
  pub fn get_dumps_dir() -> std::path::PathBuf {
@@ -31,6 +658,1107 @@ index 02e26f5..b4f0221 100644
 +        let _ = std::fs::create_dir_all(&dumps_dir);
 +        return dumps_dir;
 +    }
++    // On macOS and Linux never next to the executable, even if it is
++    // writable (Home Manager copies .app bundles into ~/Applications).
++    #[cfg(unix)]
++    if let Some(state) = crate::logging::state_dir() {
++        let dumps_dir = state.join("phos5gui").join("dumps");
++        if std::fs::create_dir_all(&dumps_dir).is_ok() {
++            return dumps_dir;
++        }
++    }
      let base_dir = std::env::current_exe()
          .ok()
          .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")));
+     let dumps_dir = base_dir.join("dumps");
+-    let _ = std::fs::create_dir_all(&dumps_dir);
++    if std::fs::create_dir_all(&dumps_dir).is_err() {
++        // Read-only install started without PHOSPHOR_DUMPS_DIR (a macOS .app
++        // from Finder): the spawn's working directory must exist.
++        let fallback = crate::logging::state_dir()
++            .unwrap_or_else(std::env::temp_dir)
++            .join("phos5gui")
++            .join("dumps");
++        let _ = std::fs::create_dir_all(&fallback);
++        return fallback;
++    }
+     std::fs::canonicalize(&dumps_dir).unwrap_or(dumps_dir)
+ }
+diff --git a/src-tauri/src/pm3/version.rs b/src-tauri/src/pm3/version.rs
+index 30c3a15..4e5e0ce 100644
+--- a/src-tauri/src/pm3/version.rs
++++ b/src-tauri/src/pm3/version.rs
+@@ -98,6 +98,14 @@ pub fn compare_versions(client_ver: &str, os_ver: &str) -> bool {
+         return false;
+     }
+ 
++    // The same version string on both sides is the same build, even when it
++    // carries neither a commit hash nor a vX.Y version - e.g. a client and
++    // firmware built together from a source tarball, which report
++    // "Iceman/master/release (no_git)".
++    if client_ver.trim() == os_ver.trim() {
++        return true;
++    }
++
+     // Primary: compare commit hashes
+     let client_commit = extract_commit_hash(client_ver);
+     let os_commit = extract_commit_hash(os_ver);
+@@ -301,6 +309,13 @@ mod tests {
+         ));
+     }
+ 
++    #[test]
++    fn test_compare_identical_without_version() {
++        // Client and firmware built together from a source tarball.
++        let v = "Iceman/master/release (no_git)-suspect  no sha256";
++        assert!(compare_versions(v, v));
++    }
++
+     #[test]
+     fn test_compare_empty() {
+         assert!(!compare_versions("", ""));
+diff --git a/src-tauri/src/pm5/bwm.rs b/src-tauri/src/pm5/bwm.rs
+index ae8ce3c..a80f4fb 100644
+--- a/src-tauri/src/pm5/bwm.rs
++++ b/src-tauri/src/pm5/bwm.rs
+@@ -1,6 +1,6 @@
+ use serde::{Deserialize, Serialize};
+ 
+-/// Battery telemetry reported by PM5 BWM (CMD_PM5_BWM_GET_BATTERY).
++/// BWM battery telemetry as shown in the UI.
+ #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+ pub struct BwmBatteryStatus {
+     pub voltage_mv: u16,
+@@ -8,40 +8,69 @@ pub struct BwmBatteryStatus {
+     pub is_charging: bool,
+ }
+ 
+-/// Decode a PM5 BWM battery telemetry frame.
++/// Size of `bwm_battery_info_t` in the firmware's include/pm3_cmd.h.
++pub const BWM_BATTERY_INFO_LEN: usize = 19;
++
++/// Decode the CMD_PM5_BWM_GET_BATTERY reply, a packed `bwm_battery_info_t`
++/// (little-endian):
+ ///
+-/// Expected raw layout (little-endian, minimum 4 bytes):
+-/// - byte 0..2: `voltage_mv` as u16 LE
+-/// - byte 2:    `battery_percent` (0..=100, clamped)
+-/// - byte 3:    status flags (bit 0 = charging)
++/// | offset | field            |
++/// |--------|------------------|
++/// | 0      | bool bwm_present |
++/// | 1      | bool gauge_ok    |
++/// | 2      | u16 soc_pct      |
++/// | 4      | u16 voltage_mv   |
++/// | 6      | i16 current_ma   |
++/// | 8      | u16 remaining_mah|
++/// | 10     | u16 full_charge_mah |
++/// | 12     | u16 design_cap_mah |
++/// | 14     | i16 temp_c10     |
++/// | 16     | u8 charger_fault |
++/// | 17     | u8 charge_status (0 none, 1 pre-charge, 2 charging, 3 done) |
++/// | 18     | u8 health_pct    |
+ ///
+-/// Returns `None` if the payload is too short.
++/// Returns `None` if the payload is too short, no BWM is fitted, or the fuel
++/// gauge could not be read (the firmware zeroes all fields then).
+ pub fn parse_battery_status(raw_bytes: &[u8]) -> Option<BwmBatteryStatus> {
+-    if raw_bytes.len() < 4 {
++    parse_battery_info(raw_bytes)
++}
++
++pub(crate) fn parse_battery_info(raw: &[u8]) -> Option<BwmBatteryStatus> {
++    if raw.len() < BWM_BATTERY_INFO_LEN {
+         return None;
+     }
+-
+-    let voltage_mv = u16::from_le_bytes([raw_bytes[0], raw_bytes[1]]);
+-    let battery_percent = raw_bytes[2].min(100);
+-    let flags = raw_bytes[3];
+-    let is_charging = (flags & 0x01) != 0;
+-
++    let bwm_present = raw[0] != 0;
++    let gauge_ok = raw[1] != 0;
++    if !bwm_present || !gauge_ok {
++        return None;
++    }
++    let soc_pct = u16::from_le_bytes([raw[2], raw[3]]);
++    let voltage_mv = u16::from_le_bytes([raw[4], raw[5]]);
++    let charge_status = raw[17];
+     Some(BwmBatteryStatus {
+         voltage_mv,
+-        battery_percent,
+-        is_charging,
++        battery_percent: soc_pct.min(100) as u8,
++        is_charging: matches!(charge_status, 1 | 2),
+     })
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{parse_battery_status, BwmBatteryStatus};
++    use super::{parse_battery_status, BwmBatteryStatus, BWM_BATTERY_INFO_LEN};
++
++    fn info(soc: u16, mv: u16, charge_status: u8) -> Vec<u8> {
++        let mut raw = vec![0u8; BWM_BATTERY_INFO_LEN];
++        raw[0] = 1;
++        raw[1] = 1;
++        raw[2..4].copy_from_slice(&soc.to_le_bytes());
++        raw[4..6].copy_from_slice(&mv.to_le_bytes());
++        raw[17] = charge_status;
++        raw
++    }
+ 
+     #[test]
+     fn test_parse_battery_status_valid_frame() {
+-        // voltage 4123 mV (0x101B LE), 87%, charging bit set
+-        let raw = [0x1B, 0x10, 87, 0x01];
+-        let status = parse_battery_status(&raw).expect("expected valid battery status");
++        let status = parse_battery_status(&info(87, 4123, 2)).expect("valid battery status");
+         assert_eq!(
+             status,
+             BwmBatteryStatus {
+@@ -53,15 +82,24 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn test_parse_battery_status_not_charging_and_clamps_percent() {
+-        let raw = [0xE8, 0x0F, 200, 0x00]; // 4072 mV, percent clamped to 100
+-        let status = parse_battery_status(&raw).expect("expected valid battery status");
++    fn test_parse_battery_status_done_is_not_charging_and_clamps_percent() {
++        let status = parse_battery_status(&info(200, 4200, 3)).expect("valid battery status");
+         assert_eq!(status.battery_percent, 100);
+         assert!(!status.is_charging);
+     }
+ 
++    #[test]
++    fn test_parse_battery_status_no_bwm_or_gauge() {
++        let mut raw = info(50, 3900, 0);
++        raw[0] = 0;
++        assert!(parse_battery_status(&raw).is_none());
++        let mut raw = info(50, 3900, 0);
++        raw[1] = 0;
++        assert!(parse_battery_status(&raw).is_none());
++    }
++
+     #[test]
+     fn test_parse_battery_status_too_short() {
+-        assert!(parse_battery_status(&[0x01, 0x02, 0x03]).is_none());
++        assert!(parse_battery_status(&[0x01, 0x01, 0x03]).is_none());
+     }
+ }
+diff --git a/src-tauri/src/pm5/cep.rs b/src-tauri/src/pm5/cep.rs
+index f8f983e..c48328a 100644
+--- a/src-tauri/src/pm5/cep.rs
++++ b/src-tauri/src/pm5/cep.rs
+@@ -1,38 +1,31 @@
+ use serde::{Deserialize, Serialize};
+ 
+-/// CEP (Communication Expansion Port) status reported by CMD_CEP_STATUS (0x0185).
++use crate::pm5::bwm::BWM_BATTERY_INFO_LEN;
++
++/// CEP (Flipper Zero port) status as shown in the UI.
+ #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+ pub struct CepStatus {
++    /// CEP handshake complete and SPI transport live.
+     pub connected: bool,
+-    pub baudrate: u32,
+-    pub rx_count: u32,
+-    pub tx_count: u32,
++    /// Firmware version string reported alongside the CEP state.
++    pub fw_version: String,
+ }
+ 
+-/// Decode a CEP status payload.
+-///
+-/// Expected raw layout (little-endian, minimum 13 bytes):
+-/// - byte 0:      connected flag (0 = disconnected, non-zero = connected)
+-/// - bytes 1..5:  baudrate as u32 LE
+-/// - bytes 5..9:  rx_count as u32 LE
+-/// - bytes 9..13: tx_count as u32 LE
+-///
+-/// Returns `None` if the payload is smaller than the required size.
++/// Decode the CMD_CEP_STATUS reply, a packed `cep_status_t`:
++/// `u8 cep_active`, `bwm_battery_info_t battery` (19 bytes),
++/// `char fw_version[24]` (NUL-terminated, may be truncated).
+ pub fn parse_cep_status(raw_bytes: &[u8]) -> Option<CepStatus> {
+-    if raw_bytes.len() < 13 {
++    let fw_start = 1 + BWM_BATTERY_INFO_LEN;
++    if raw_bytes.len() < fw_start {
+         return None;
+     }
+-
+     let connected = raw_bytes[0] != 0;
+-    let baudrate = u32::from_le_bytes([raw_bytes[1], raw_bytes[2], raw_bytes[3], raw_bytes[4]]);
+-    let rx_count = u32::from_le_bytes([raw_bytes[5], raw_bytes[6], raw_bytes[7], raw_bytes[8]]);
+-    let tx_count = u32::from_le_bytes([raw_bytes[9], raw_bytes[10], raw_bytes[11], raw_bytes[12]]);
+-
++    let fw = &raw_bytes[fw_start..raw_bytes.len().min(fw_start + 24)];
++    let end = fw.iter().position(|&b| b == 0).unwrap_or(fw.len());
++    let fw_version = String::from_utf8_lossy(&fw[..end]).trim().to_string();
+     Some(CepStatus {
+         connected,
+-        baudrate,
+-        rx_count,
+-        tx_count,
++        fw_version,
+     })
+ }
+ 
+@@ -42,30 +35,21 @@ mod tests {
+ 
+     #[test]
+     fn test_parse_cep_status_valid_payload() {
+-        // connected=1, baudrate=115200 (0x0001C200), rx_count=42, tx_count=7
+-        let raw = [
+-            0x01, // connected
+-            0x00, 0xC2, 0x01, 0x00, // baudrate LE
+-            0x2A, 0x00, 0x00, 0x00, // rx_count LE
+-            0x07, 0x00, 0x00, 0x00, // tx_count LE
+-        ];
+-
+-        let status = parse_cep_status(&raw).expect("expected valid CEP status");
++        let mut raw = vec![0u8; 1 + 19 + 24];
++        raw[0] = 1;
++        raw[20..26].copy_from_slice(b"v4.123");
+         assert_eq!(
+-            status,
+-            CepStatus {
++            parse_cep_status(&raw),
++            Some(CepStatus {
+                 connected: true,
+-                baudrate: 115_200,
+-                rx_count: 42,
+-                tx_count: 7,
+-            }
++                fw_version: "v4.123".into(),
++            })
+         );
+     }
+ 
+     #[test]
+     fn test_parse_cep_status_short_payload_returns_none() {
+         assert!(parse_cep_status(&[]).is_none());
+-        assert!(parse_cep_status(&[0x01, 0x00, 0xC2, 0x01]).is_none());
+-        assert!(parse_cep_status(&[0u8; 12]).is_none());
++        assert!(parse_cep_status(&[0u8; 19]).is_none());
+     }
+ }
+diff --git a/src-tauri/src/pm5/firmware.rs b/src-tauri/src/pm5/firmware.rs
+index eb75c04..f4438a7 100644
+--- a/src-tauri/src/pm5/firmware.rs
++++ b/src-tauri/src/pm5/firmware.rs
+@@ -103,6 +103,15 @@ fn firmware_dirs(variant: Pm5Variant) -> Vec<PathBuf> {
+     if let Ok(exe) = std::env::current_exe() {
+         if let Some(dir) = exe.parent() {
+             dirs.push(dir.join("firmware").join("pm5").join(variant.as_str()));
++            // The bundle's resources without TAURI_RESOURCE_DIR: a macOS
++            // .app (Contents/MacOS -> Contents/Resources).
++            dirs.push(
++                dir.join("..")
++                    .join("Resources")
++                    .join("firmware")
++                    .join("pm5")
++                    .join(variant.as_str()),
++            );
+         }
+     }
+ 
+diff --git a/src-tauri/src/pm5/hardware.rs b/src-tauri/src/pm5/hardware.rs
+index 77e9172..44fea1e 100644
+--- a/src-tauri/src/pm5/hardware.rs
++++ b/src-tauri/src/pm5/hardware.rs
+@@ -3,10 +3,12 @@ use serde::{Deserialize, Serialize};
+ /// Factory production info reported by the PM5 device.
+ #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+ pub struct FactoryInfo {
++    /// MCU chip unique ID (12 bytes, hex).
+     pub serial_number: String,
+-    pub batch_id: String,
++    pub production_id: u32,
++    /// Production time (UTC, YYYY-MM-DD HH:MM), empty if unset.
+     pub production_date: String,
+-    pub qc_passed: bool,
++    pub hardware_version: u32,
+ }
+ 
+ /// Antenna tuning and telemetry status reported by the PM5 device.
+@@ -18,55 +20,38 @@ pub struct AntennaStatus {
+     pub tuning_active: bool,
+ }
+ 
+-/// Decode a factory info payload.
++/// Decode the CMD_EEPROM_FACTORY_INFO_READ reply: the 256-byte factory EEPROM,
++/// laid out as `proxmark5_factory_info_v1_t` (include/pm3_cmd.h, packed, LE):
++/// `u8 factory_info_version`, `u8 signature[64]`, then
++/// `u64 unix_timestamp`, `u8 chip_unique_id[12]`, `u32 production_id`,
++/// `u32 hardware_version`, `u8 aes_key[16]`, reserved. The AES key is never
++/// exposed.
+ ///
+-/// Expected raw layout (length-prefixed UTF-8 strings):
+-/// - byte 0:        qc_passed flag (0 = failed, non-zero = passed)
+-/// - byte 1:        serial_number length (u8)
+-/// - bytes 2..:     serial_number UTF-8
+-/// - next byte:     batch_id length (u8)
+-/// - next bytes:    batch_id UTF-8
+-/// - next byte:     production_date length (u8)
+-/// - next bytes:    production_date UTF-8
+-///
+-/// Returns `None` if the payload is truncated or any string is not valid UTF-8.
+-pub fn parse_factory_info(raw_bytes: &[u8]) -> Option<FactoryInfo> {
+-    if raw_bytes.is_empty() {
+-        return None;
+-    }
+-
+-    let qc_passed = raw_bytes[0] != 0;
+-    let mut offset: usize = 1;
+-
+-    // Helper to read a length-prefixed UTF-8 string advancing `offset`.
+-    let len = *raw_bytes.get(offset)? as usize;
+-    offset += 1;
+-    if offset + len > raw_bytes.len() {
+-        return None;
+-    }
+-    let serial_number = String::from_utf8(raw_bytes[offset..offset + len].to_vec()).ok()?;
+-    offset += len;
+-
+-    let len = *raw_bytes.get(offset)? as usize;
+-    offset += 1;
+-    if offset + len > raw_bytes.len() {
++/// Returns `None` if the payload is too short or the EEPROM is blank
++/// (version byte 0x00 or 0xFF).
++pub fn parse_factory_info(raw: &[u8]) -> Option<FactoryInfo> {
++    const INFO: usize = 1 + 64;
++    if raw.len() < INFO + 8 + 12 + 4 + 4 {
+         return None;
+     }
+-    let batch_id = String::from_utf8(raw_bytes[offset..offset + len].to_vec()).ok()?;
+-    offset += len;
+-
+-    let len = *raw_bytes.get(offset)? as usize;
+-    offset += 1;
+-    if offset + len > raw_bytes.len() {
++    if raw[0] == 0x00 || raw[0] == 0xFF {
+         return None;
+     }
+-    let production_date = String::from_utf8(raw_bytes[offset..offset + len].to_vec()).ok()?;
+-
++    let ts = u64::from_le_bytes(raw[INFO..INFO + 8].try_into().ok()?);
++    let uid = &raw[INFO + 8..INFO + 20];
++    let production_id = u32::from_le_bytes(raw[INFO + 20..INFO + 24].try_into().ok()?);
++    let hardware_version = u32::from_le_bytes(raw[INFO + 24..INFO + 28].try_into().ok()?);
++    let production_date = i64::try_from(ts)
++        .ok()
++        .filter(|&t| t > 0)
++        .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
++        .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
++        .unwrap_or_default();
+     Some(FactoryInfo {
+-        serial_number,
+-        batch_id,
++        serial_number: uid.iter().map(|b| format!("{b:02X}")).collect(),
++        production_id,
+         production_date,
+-        qc_passed,
++        hardware_version,
+     })
+ }
+ 
+@@ -104,67 +89,28 @@ mod tests {
+ 
+     #[test]
+     fn test_parse_factory_info_valid_payload() {
+-        // qc_passed=1, serial="SN12345", batch="BATCH-A", date="2026-01-15"
+-        let serial = b"SN12345";
+-        let batch = b"BATCH-A";
+-        let date = b"2026-01-15";
+-
+-        let mut raw = Vec::new();
+-        raw.push(0x01); // qc_passed
+-        raw.push(serial.len() as u8);
+-        raw.extend_from_slice(serial);
+-        raw.push(batch.len() as u8);
+-        raw.extend_from_slice(batch);
+-        raw.push(date.len() as u8);
+-        raw.extend_from_slice(date);
+-
+-        let info = parse_factory_info(&raw).expect("expected valid factory info");
++        let mut raw = vec![0u8; 256];
++        raw[0] = 1;
++        raw[65..73].copy_from_slice(&1_768_435_200u64.to_le_bytes()); // 2026-01-15 00:00 UTC
++        raw[73..85].copy_from_slice(&[0xAB; 12]);
++        raw[85..89].copy_from_slice(&42u32.to_le_bytes());
++        raw[89..93].copy_from_slice(&3u32.to_le_bytes());
+         assert_eq!(
+-            info,
+-            FactoryInfo {
+-                serial_number: "SN12345".to_string(),
+-                batch_id: "BATCH-A".to_string(),
+-                production_date: "2026-01-15".to_string(),
+-                qc_passed: true,
+-            }
+-        );
+-    }
+-
+-    #[test]
+-    fn test_parse_factory_info_qc_failed() {
+-        // qc_passed=0, empty strings
+-        let raw = [0x00, 0x00, 0x00, 0x00];
+-
+-        let info = parse_factory_info(&raw).expect("expected valid factory info");
+-        assert_eq!(
+-            info,
+-            FactoryInfo {
+-                serial_number: String::new(),
+-                batch_id: String::new(),
+-                production_date: String::new(),
+-                qc_passed: false,
+-            }
++            parse_factory_info(&raw),
++            Some(FactoryInfo {
++                serial_number: "AB".repeat(12),
++                production_id: 42,
++                production_date: "2026-01-15 00:00".into(),
++                hardware_version: 3,
++            })
+         );
+     }
+ 
+     #[test]
+-    fn test_parse_factory_info_invalid_utf8() {
+-        // valid header but invalid UTF-8 in serial
+-        let mut raw = Vec::new();
+-        raw.push(0x01);
+-        raw.push(2);
+-        raw.extend_from_slice(&[0xFF, 0xFE]);
+-        raw.push(0);
+-        raw.push(0);
+-
+-        assert!(parse_factory_info(&raw).is_none());
+-    }
+-
+-    #[test]
+-    fn test_parse_factory_info_short_payload_returns_none() {
+-        assert!(parse_factory_info(&[]).is_none());
+-        assert!(parse_factory_info(&[0x01]).is_none());
+-        assert!(parse_factory_info(&[0x01, 0x05, b'S', b'N']).is_none());
++    fn test_parse_factory_info_blank_or_short() {
++        assert!(parse_factory_info(&[0xFF; 256]).is_none());
++        assert!(parse_factory_info(&[0x00; 256]).is_none());
++        assert!(parse_factory_info(&[0x01; 50]).is_none());
+     }
+ 
+     #[test]
+diff --git a/src-tauri/src/probe/ng_protocol.rs b/src-tauri/src/probe/ng_protocol.rs
+index 2fac64d..dd768ef 100644
+--- a/src-tauri/src/probe/ng_protocol.rs
++++ b/src-tauri/src/probe/ng_protocol.rs
+@@ -58,26 +58,11 @@ const CMD_CAPABILITIES: u16 = 0x0112;
+ const CMD_PM5_BWM_GET_BATTERY: u16 = 0x0184;
+ /// CMD_CEP_STATUS — returns PM5 CEP (Communication Expansion Port) status.
+ const CMD_CEP_STATUS: u16 = 0x0185;
+-/// CMD_FPGA_STATUS — returns PM5 FPGA management status.
+-const CMD_FPGA_STATUS: u16 = 0x0501;
+-/// CMD_FPGA_BITSTREAM_LOAD — load a bitstream into the PM5 FPGA (0x0501 family).
+-///
+-/// The PM5 FPGA management opcode block is `0x0501..0x0503` (Section 8.1). The
+-/// bitstream load opcode is exposed here so `pm5_provision` can push a concrete
+-/// bitstream frame instead of guessing client CLI strings.
+-pub const CMD_FPGA_BITSTREAM_LOAD: u16 = 0x0501;
+-/// CMD_PM5_POWER_GET_STATUS — returns PM5 power rail telemetry.
+-const CMD_PM5_POWER_GET_STATUS: u16 = 0x0170;
+-/// CMD_PM5_POWER_SET_RAIL — enables/disables a PM5 power rail.
+-const CMD_PM5_POWER_SET_RAIL: u16 = 0x0171;
+-/// CMD_PM5_RGB_SET_COLOR — sets PM5 RGB LED color/mode/brightness.
+-const CMD_PM5_RGB_SET_COLOR: u16 = 0x0180;
+-/// CMD_PM5_RGB_GET_STATUS — returns PM5 RGB LED status.
+-const CMD_PM5_RGB_GET_STATUS: u16 = 0x0182;
+-/// CMD_PM5_GET_FACTORY_INFO — returns PM5 factory production info.
+-const CMD_PM5_GET_FACTORY_INFO: u16 = 0x0160;
+-/// CMD_PM5_ANTENNA_GET_STATUS — returns PM5 antenna tuning/telemetry.
+-const CMD_PM5_ANTENNA_GET_STATUS: u16 = 0x0162;
++/// CMD_PM5_RGB_SET — sets the antenna RGB LED colour (payload: r, g, b).
++const CMD_PM5_RGB_SET_COLOR: u16 = 0x0178;
++/// CMD_EEPROM_FACTORY_INFO_READ — returns the 256-byte factory info EEPROM
++/// (proxmark5_factory_info_v1_t).
++const CMD_PM5_GET_FACTORY_INFO: u16 = 0x0172;
+ 
+ /// Postamble magic accepted when a device omits a real CRC (0x3362).
+ const POSTAMBLE_MAGIC: u16 = 0x3362;
+@@ -156,18 +141,20 @@ pub struct NgResponse {
+ }
+ 
+ // ---------------------------------------------------------------------------
+-// CRC16 (CCITT-FALSE, poly 0x1021, init 0xFFFF)
++// CRC16 (CRC-14443-A: reflected poly 0x8408, init 0x6363), as used by the
++// Proxmark3 client and firmware for NG frames (common/crc16.c, CRC_14443_A).
++// Stored little-endian (low byte first) in the postamble.
+ // ---------------------------------------------------------------------------
+ 
+ fn crc16(data: &[u8]) -> u16 {
+-    let mut crc: u16 = 0xFFFF;
++    let mut crc: u16 = 0x6363;
+     for &byte in data {
+-        crc ^= (byte as u16) << 8;
++        crc ^= byte as u16;
+         for _ in 0..8 {
+-            if crc & 0x8000 != 0 {
+-                crc = (crc << 1) ^ 0x1021;
++            if crc & 0x0001 != 0 {
++                crc = (crc >> 1) ^ 0x8408;
+             } else {
+-                crc <<= 1;
++                crc >>= 1;
+             }
+         }
+     }
+@@ -192,7 +179,9 @@ pub fn build_ng_frame(cmd: u16, payload: &[u8]) -> Vec<u8> {
+     frame.extend_from_slice(payload);
+ 
+     let crc = crc16(&frame[..COMMAND_PREAMBLE_LEN + payload.len()]);
+-    frame.extend_from_slice(&crc.to_le_bytes());
++    // The firmware compares `(first << 8) + second` (first = CRC low byte)
++    // with the little-endian postamble u16, so the CRC goes high byte first.
++    frame.extend_from_slice(&crc.to_be_bytes());
+     frame
+ }
+ 
+@@ -228,10 +217,13 @@ pub fn read_ng_response(port: &mut dyn SerialPort) -> Result<NgResponse, AppErro
+     port.read_exact(&mut post).map_err(|e| {
+         AppError::CommandFailed(format!("Failed to read NG response postamble: {e}"))
+     })?;
+-    let crc = u16::from_le_bytes([post[0], post[1]]);
++    // Over USB the firmware sends the postamble magic instead of a CRC;
++    // a real CRC is sent high byte first (see build_ng_frame).
++    let postamble = u16::from_le_bytes([post[0], post[1]]);
++    let crc = u16::from_be_bytes([post[0], post[1]]);
+ 
+     let expected_crc = crc16(&[&pre[..], &data].concat());
+-    if crc != POSTAMBLE_MAGIC && crc != expected_crc {
++    if postamble != POSTAMBLE_MAGIC && crc != expected_crc {
+         return Err(AppError::CommandFailed(format!(
+             "NG response CRC mismatch: got 0x{crc:04X}, expected 0x{expected_crc:04X}"
+         )));
+@@ -414,149 +406,8 @@ pub async fn query_cep_status_raw(port: &str, baudrate: u32) -> Result<Vec<u8>,
+     Ok(result?)
+ }
+ 
+-/// Query PM5 FPGA management status via direct serial NG command.
+-/// Sends CMD_FPGA_STATUS (0x0501) and returns the raw response payload.
+-/// Releases the port with a short delay to avoid Windows COM handle contention.
+-pub async fn query_fpga_status_raw(port: &str, baudrate: u32) -> Result<Vec<u8>, AppError> {
+-    let lock = port_serial_lock(port);
+-    let _guard = lock.lock().await;
+-    let port = port.to_string();
+-    let result = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
+-        let mut sp = serialport::new(&port, baudrate)
+-            .timeout(Duration::from_millis(5000))
+-            .open()
+-            .map_err(|e| {
+-                AppError::CommandFailed(format!("Failed to open serial port {port}: {e}"))
+-            })?;
+-
+-        let frame = build_ng_frame(CMD_FPGA_STATUS, &[]);
+-        sp.write_all(&frame).map_err(|e| {
+-            AppError::CommandFailed(format!("Failed to write CMD_FPGA_STATUS: {e}"))
+-        })?;
+-
+-        let resp = read_ng_response(&mut *sp)?;
+-        if resp.status != 0 {
+-            return Err(AppError::CommandFailed(format!(
+-                "CMD_FPGA_STATUS rejected with status {} reason {}",
+-                resp.status, resp.reason
+-            )));
+-        }
+-
+-        drop(sp);
+-        Ok(resp.data)
+-    })
+-    .await
+-    .map_err(|e| AppError::CommandFailed(format!("FPGA query task failed: {e}")))?;
+-
+-    sleep(Duration::from_millis(150)).await;
+-    Ok(result?)
+-}
+-
+-/// Build the NG frame that loads an FPGA bitstream (CMD_FPGA_BITSTREAM_LOAD).
+-///
+-/// The whole bitstream is carried as the frame payload. Bitstreams larger than
+-/// the 15-bit NG payload limit are rejected by `load_fpga_bitstream_raw` rather
+-/// than silently truncated.
+-pub fn build_fpga_bitstream_frame(bitstream: &[u8]) -> Vec<u8> {
+-    build_ng_frame(CMD_FPGA_BITSTREAM_LOAD, bitstream)
+-}
+-
+-/// Load an FPGA bitstream into the PM5 device via CMD_FPGA_BITSTREAM_LOAD.
+-///
+-/// Sends the raw NG frame carrying the bitstream bytes and returns the response
+-/// payload. Acquires the shared per-port serial lock so this cannot race a
+-/// client process spawn or another serial query on the same port.
+-pub async fn load_fpga_bitstream_raw(
+-    port: &str,
+-    baudrate: u32,
+-    bitstream: &[u8],
+-) -> Result<Vec<u8>, AppError> {
+-    if bitstream.is_empty() {
+-        return Err(AppError::CommandFailed("FPGA bitstream is empty".into()));
+-    }
+-    if bitstream.len() > MAX_PAYLOAD_LEN {
+-        return Err(AppError::CommandFailed(format!(
+-            "FPGA bitstream is {} bytes, exceeding the single-frame NG payload limit of {} bytes",
+-            bitstream.len(),
+-            MAX_PAYLOAD_LEN
+-        )));
+-    }
+-
+-    let lock = port_serial_lock(port);
+-    let _guard = lock.lock().await;
+-    let port = port.to_string();
+-    let bitstream = bitstream.to_vec();
+-    let result = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
+-        let mut sp = serialport::new(&port, baudrate)
+-            .timeout(Duration::from_secs(10))
+-            .open()
+-            .map_err(|e| {
+-                AppError::CommandFailed(format!("Failed to open serial port {port}: {e}"))
+-            })?;
+-
+-        let frame = build_fpga_bitstream_frame(&bitstream);
+-        sp.write_all(&frame).map_err(|e| {
+-            AppError::CommandFailed(format!("Failed to write CMD_FPGA_BITSTREAM_LOAD: {e}"))
+-        })?;
+-
+-        let resp = read_ng_response(&mut *sp)?;
+-        if resp.status != 0 {
+-            return Err(AppError::CommandFailed(format!(
+-                "CMD_FPGA_BITSTREAM_LOAD rejected with status {} reason {}",
+-                resp.status, resp.reason
+-            )));
+-        }
+-
+-        drop(sp);
+-        Ok(resp.data)
+-    })
+-    .await
+-    .map_err(|e| AppError::CommandFailed(format!("FPGA bitstream load task failed: {e}")))?;
+-
+-    sleep(Duration::from_millis(150)).await;
+-    result
+-}
+-
+-/// Query PM5 RGB LED status via direct serial NG command.
+-/// Sends CMD_PM5_RGB_GET_STATUS (0x0182) and returns the raw response payload.
+-/// Releases the port with a short delay to avoid Windows COM handle contention.
+-pub async fn query_rgb_status_raw(port: &str, baudrate: u32) -> Result<Vec<u8>, AppError> {
+-    let lock = port_serial_lock(port);
+-    let _guard = lock.lock().await;
+-    let port = port.to_string();
+-    let result = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
+-        let mut sp = serialport::new(&port, baudrate)
+-            .timeout(Duration::from_millis(2000))
+-            .open()
+-            .map_err(|e| {
+-                AppError::CommandFailed(format!("Failed to open serial port {port}: {e}"))
+-            })?;
+-
+-        let frame = build_ng_frame(CMD_PM5_RGB_GET_STATUS, &[]);
+-        sp.write_all(&frame).map_err(|e| {
+-            AppError::CommandFailed(format!("Failed to write CMD_PM5_RGB_GET_STATUS: {e}"))
+-        })?;
+-
+-        let resp = read_ng_response(&mut *sp)?;
+-        if resp.status != 0 {
+-            return Err(AppError::CommandFailed(format!(
+-                "CMD_PM5_RGB_GET_STATUS rejected with status {} reason {}",
+-                resp.status, resp.reason
+-            )));
+-        }
+-
+-        drop(sp);
+-        Ok(resp.data)
+-    })
+-    .await
+-    .map_err(|e| AppError::CommandFailed(format!("RGB query task failed: {e}")))?;
+-
+-    sleep(Duration::from_millis(150)).await;
+-    Ok(result?)
+-}
+-
+ /// Send an RGB LED configuration command to the PM5 device.
+-/// Sends CMD_PM5_RGB_SET_COLOR (0x0180) with the given payload and verifies the response.
++/// Sends CMD_PM5_RGB_SET (0x0178) with the given payload and verifies the response.
+ /// Releases the port with a short delay to avoid Windows COM handle contention.
+ pub async fn send_rgb_command_raw(
+     port: &str,
+@@ -598,89 +449,8 @@ pub async fn send_rgb_command_raw(
+     result
+ }
+ 
+-/// Query PM5 power rail telemetry via direct serial NG command.
+-/// Sends CMD_PM5_POWER_GET_STATUS (0x0170) and returns the raw response payload.
+-/// Releases the port with a short delay to avoid Windows COM handle contention.
+-pub async fn query_power_status_raw(port: &str, baudrate: u32) -> Result<Vec<u8>, AppError> {
+-    let lock = port_serial_lock(port);
+-    let _guard = lock.lock().await;
+-    let port = port.to_string();
+-    let result = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
+-        let mut sp = serialport::new(&port, baudrate)
+-            .timeout(Duration::from_millis(2000))
+-            .open()
+-            .map_err(|e| {
+-                AppError::CommandFailed(format!("Failed to open serial port {port}: {e}"))
+-            })?;
+-
+-        let frame = build_ng_frame(CMD_PM5_POWER_GET_STATUS, &[]);
+-        sp.write_all(&frame).map_err(|e| {
+-            AppError::CommandFailed(format!("Failed to write CMD_PM5_POWER_GET_STATUS: {e}"))
+-        })?;
+-
+-        let resp = read_ng_response(&mut *sp)?;
+-        if resp.status != 0 {
+-            return Err(AppError::CommandFailed(format!(
+-                "CMD_PM5_POWER_GET_STATUS rejected with status {} reason {}",
+-                resp.status, resp.reason
+-            )));
+-        }
+-
+-        drop(sp);
+-        Ok(resp.data)
+-    })
+-    .await
+-    .map_err(|e| AppError::CommandFailed(format!("Power query task failed: {e}")))?;
+-
+-    sleep(Duration::from_millis(150)).await;
+-    Ok(result?)
+-}
+-
+-/// Send a power rail enable/disable command to the PM5 device.
+-/// Sends CMD_PM5_POWER_SET_RAIL (0x0171) with the given payload and verifies the response.
+-/// Releases the port with a short delay to avoid Windows COM handle contention.
+-pub async fn send_power_command_raw(
+-    port: &str,
+-    baudrate: u32,
+-    payload: &[u8],
+-) -> Result<(), AppError> {
+-    let lock = port_serial_lock(port);
+-    let _guard = lock.lock().await;
+-    let port = port.to_string();
+-    let payload = payload.to_vec();
+-    let result = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+-        let mut sp = serialport::new(&port, baudrate)
+-            .timeout(Duration::from_millis(2000))
+-            .open()
+-            .map_err(|e| {
+-                AppError::CommandFailed(format!("Failed to open serial port {port}: {e}"))
+-            })?;
+-
+-        let frame = build_ng_frame(CMD_PM5_POWER_SET_RAIL, &payload);
+-        sp.write_all(&frame).map_err(|e| {
+-            AppError::CommandFailed(format!("Failed to write CMD_PM5_POWER_SET_RAIL: {e}"))
+-        })?;
+-
+-        let resp = read_ng_response(&mut *sp)?;
+-        if resp.status != 0 {
+-            return Err(AppError::CommandFailed(format!(
+-                "CMD_PM5_POWER_SET_RAIL rejected with status {} reason {}",
+-                resp.status, resp.reason
+-            )));
+-        }
+-
+-        drop(sp);
+-        Ok(())
+-    })
+-    .await
+-    .map_err(|e| AppError::CommandFailed(format!("Power command task failed: {e}")))?;
+-
+-    sleep(Duration::from_millis(150)).await;
+-    result
+-}
+-
+ /// Query PM5 factory production info via direct serial NG command.
+-/// Sends CMD_PM5_GET_FACTORY_INFO (0x0160) and returns the raw response payload.
++/// Sends CMD_EEPROM_FACTORY_INFO_READ (0x0172) and returns the raw response payload.
+ /// Releases the port with a short delay to avoid Windows COM handle contention.
+ pub async fn query_factory_info_raw(port: &str, baudrate: u32) -> Result<Vec<u8>, AppError> {
+     let lock = port_serial_lock(port);
+@@ -717,73 +487,23 @@ pub async fn query_factory_info_raw(port: &str, baudrate: u32) -> Result<Vec<u8>
+     Ok(result?)
+ }
+ 
+-/// Query PM5 antenna tuning/telemetry status via direct serial NG command.
+-/// Sends CMD_PM5_ANTENNA_GET_STATUS (0x0162) and returns the raw response payload.
+-/// Releases the port with a short delay to avoid Windows COM handle contention.
+-pub async fn query_antenna_status_raw(port: &str, baudrate: u32) -> Result<Vec<u8>, AppError> {
+-    let lock = port_serial_lock(port);
+-    let _guard = lock.lock().await;
+-    let port = port.to_string();
+-    let result = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, AppError> {
+-        let mut sp = serialport::new(&port, baudrate)
+-            .timeout(Duration::from_millis(2000))
+-            .open()
+-            .map_err(|e| {
+-                AppError::CommandFailed(format!("Failed to open serial port {port}: {e}"))
+-            })?;
+-
+-        let frame = build_ng_frame(CMD_PM5_ANTENNA_GET_STATUS, &[]);
+-        sp.write_all(&frame).map_err(|e| {
+-            AppError::CommandFailed(format!("Failed to write CMD_PM5_ANTENNA_GET_STATUS: {e}"))
+-        })?;
+-
+-        let resp = read_ng_response(&mut *sp)?;
+-        if resp.status != 0 {
+-            return Err(AppError::CommandFailed(format!(
+-                "CMD_PM5_ANTENNA_GET_STATUS rejected with status {} reason {}",
+-                resp.status, resp.reason
+-            )));
+-        }
+-
+-        drop(sp);
+-        Ok(resp.data)
+-    })
+-    .await
+-    .map_err(|e| AppError::CommandFailed(format!("Antenna query task failed: {e}")))?;
+-
+-    sleep(Duration::from_millis(150)).await;
+-    Ok(result?)
+-}
+-
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
+     #[test]
+-    fn fpga_bitstream_frame_has_correct_header_and_payload() {
+-        let frame = build_fpga_bitstream_frame(&[0xAA, 0xBB]);
+-
+-        assert_eq!(&frame[0..4], &REQUEST_MAGIC.to_le_bytes());
+-        let len_ng = u16::from_le_bytes([frame[4], frame[5]]);
+-        assert_eq!(len_ng & 0x7FFF, 2);
+-        assert_eq!(len_ng & NG_FLAG, NG_FLAG);
+-        assert_eq!(
+-            u16::from_le_bytes([frame[6], frame[7]]),
+-            CMD_FPGA_BITSTREAM_LOAD
+-        );
+-        assert_eq!(&frame[8..10], &[0xAA, 0xBB]);
+-        assert_eq!(
+-            u16::from_le_bytes([frame[10], frame[11]]),
+-            crc16(&frame[..10])
+-        );
++    fn crc16_is_crc_14443_a() {
++        // Standard check value of CRC-16/ISO-IEC-14443-3-A.
++        assert_eq!(crc16(b"123456789"), 0xBF05);
+     }
+ 
+     #[test]
+-    fn fpga_bitstream_frame_empty_payload() {
+-        let frame = build_fpga_bitstream_frame(&[]);
+-        let len_ng = u16::from_le_bytes([frame[4], frame[5]]);
+-        assert_eq!(len_ng & 0x7FFF, 0);
+-        assert_eq!(frame.len(), COMMAND_PREAMBLE_LEN + POSTAMBLE_LEN);
++    fn ping_frame_matches_firmware_capture() {
++        // CMD_PING with payload 0..32, accepted by a PM5 (echo verified on hardware).
++        let payload: Vec<u8> = (0..32u8).collect();
++        let frame = build_ng_frame(CMD_PING, &payload);
++        assert_eq!(&frame[..8], &[0x50, 0x4d, 0x33, 0x61, 0x20, 0x80, 0x09, 0x01]);
++        assert_eq!(&frame[frame.len() - 2..], &[0x19, 0x83]);
+     }
+ 
+     #[test]
+diff --git a/src/components/layout/MainLayoutShell.tsx b/src/components/layout/MainLayoutShell.tsx
+index cf2d02d..33d95ef 100644
+--- a/src/components/layout/MainLayoutShell.tsx
++++ b/src/components/layout/MainLayoutShell.tsx
+@@ -60,7 +60,9 @@ export function MainLayoutShell() {
+   }, [wizard.detect, wizard.isLoading, wizard.context.port, wizard.context.errorMessage]);
+ 
+   // Determine whether the connected device is a PM5.
+-  const isPm5 = wizard.context.model ? String(wizard.context.model).toUpperCase().includes('PM5') : false;
++  // The client reports the model as "Proxmark5", which does not contain "PM5".
++  const modelUpper = wizard.context.model ? String(wizard.context.model).toUpperCase() : '';
++  const isPm5 = modelUpper.includes('PM5') || modelUpper.includes('PROXMARK5');
+ 
+   // Derive PM5 feature gating from the version-match status.
+   const featureSet: UiFeatureSet = useMemo(
+diff --git a/src/components/modals/VersionMismatchModal.tsx b/src/components/modals/VersionMismatchModal.tsx
+index 67a07d6..dae7a37 100644
+--- a/src/components/modals/VersionMismatchModal.tsx
++++ b/src/components/modals/VersionMismatchModal.tsx
+@@ -7,6 +7,26 @@ export type VersionMatchStatus =
+   | { ClientOutdated: { device_ver: number; client_ver: number } }
+   | { ProbeFailed: { reason: string } };
+ 
++/**
++ * The Rust enum is serialized adjacently tagged
++ * (`#[serde(tag = "status", content = "detail")]`), so `evaluate_version_match`
++ * returns e.g. `{"status":"Matched"}` or
++ * `{"status":"ClientOutdated","detail":{...}}`. Convert that to the shape the
++ * UI checks for (`'Matched'` or `{ ClientOutdated: {...} }`).
++ */
++export function toVersionMatchStatus(raw: unknown): VersionMatchStatus {
++  if (raw === 'Matched') return 'Matched';
++  if (raw && typeof raw === 'object' && 'status' in raw) {
++    const { status, detail } = raw as { status: string; detail?: unknown };
++    if (status === 'Matched') return 'Matched';
++    if (status === 'DeviceOutdated' || status === 'ClientOutdated' || status === 'ProbeFailed') {
++      return { [status]: detail } as VersionMatchStatus;
++    }
++    return { ProbeFailed: { reason: `Unknown version status: ${status}` } };
++  }
++  return raw as VersionMatchStatus;
++}
++
+ export interface VersionMismatchModalProps {
+   status: VersionMatchStatus | null;
+   isOpen: boolean;
+diff --git a/src/components/modals/index.ts b/src/components/modals/index.ts
+index cc01059..1b3194d 100644
+--- a/src/components/modals/index.ts
++++ b/src/components/modals/index.ts
+@@ -6,6 +6,7 @@ export type { OutdatedDesktopClientModalProps } from './OutdatedDesktopClientMod
+ 
+ export { VersionMismatchModal } from './VersionMismatchModal';
+ export type { VersionMismatchModalProps, VersionMatchStatus } from './VersionMismatchModal';
++export { toVersionMatchStatus } from './VersionMismatchModal';
+ 
+ export { Pm5UpdateModal } from './Pm5UpdateModal';
+ export type {
+diff --git a/src/components/panels/CepPanel.tsx b/src/components/panels/CepPanel.tsx
+index ae82808..dedde10 100644
+--- a/src/components/panels/CepPanel.tsx
++++ b/src/components/panels/CepPanel.tsx
+@@ -4,9 +4,7 @@ import { TerminalPanel } from '../shared/TerminalPanel';
+ 
+ export interface CepStatus {
+   connected: boolean;
+-  baudrate: number;
+-  rx_count: number;
+-  tx_count: number;
++  fw_version: string;
+ }
+ 
+ export interface CepPanelProps {
+@@ -163,9 +161,6 @@ export function CepPanel({ port, canAccessCep, pollIntervalMs = 5000 }: CepPanel
+               >
+                 {status.connected ? 'CONNECTED' : 'DISCONNECTED'}
+               </span>
+-              <span style={{ color: 'var(--green-dim)', fontSize: '12px' }}>
+-                {status.baudrate} bps
+-              </span>
+             </div>
+ 
+             <div style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '4px 12px', fontSize: '12px' }}>
+@@ -173,12 +168,8 @@ export function CepPanel({ port, canAccessCep, pollIntervalMs = 5000 }: CepPanel
+               <span style={{ color: status.connected ? 'var(--green-bright)' : 'var(--amber)' }}>
+                 {status.connected ? 'CONNECTED' : 'DISCONNECTED'}
+               </span>
+-              <span style={{ color: 'var(--green-dim)' }}>BAUDRATE</span>
+-              <span>{status.baudrate} bps</span>
+-              <span style={{ color: 'var(--green-dim)' }}>RX COUNT</span>
+-              <span>{status.rx_count}</span>
+-              <span style={{ color: 'var(--green-dim)' }}>TX COUNT</span>
+-              <span>{status.tx_count}</span>
++              <span style={{ color: 'var(--green-dim)' }}>FIRMWARE</span>
++              <span>{status.fw_version || 'N/A'}</span>
+             </div>
+           </div>
+         )}
+diff --git a/src/components/panels/FactoryInfoPanel.tsx b/src/components/panels/FactoryInfoPanel.tsx
+index 6d624e4..f87be3b 100644
+--- a/src/components/panels/FactoryInfoPanel.tsx
++++ b/src/components/panels/FactoryInfoPanel.tsx
+@@ -4,9 +4,9 @@ import { TerminalPanel } from '../shared/TerminalPanel';
+ 
+ export interface FactoryInfo {
+   serial_number: string;
+-  batch_id: string;
++  production_id: number;
+   production_date: string;
+-  qc_passed: boolean;
++  hardware_version: number;
+ }
+ 
+ export interface FactoryInfoPanelProps {
+@@ -55,7 +55,6 @@ export function FactoryInfoPanel({ port }: FactoryInfoPanelProps) {
+     }
+   }, [port, fetchInfo]);
+ 
+-  const qcPassed = info?.qc_passed ?? false;
+ 
+   return (
+     <TerminalPanel title="FACTORY INFO">
+@@ -106,25 +105,14 @@ export function FactoryInfoPanel({ port }: FactoryInfoPanelProps) {
+ 
+         {info && (
+           <div style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '4px 12px', fontSize: '12px' }}>
+-            <span style={{ color: 'var(--green-dim)' }}>SERIAL NUMBER</span>
++            <span style={{ color: 'var(--green-dim)' }}>CHIP ID</span>
+             <span style={{ color: 'var(--green-bright)' }}>{info.serial_number || 'N/A'}</span>
+-            <span style={{ color: 'var(--green-dim)' }}>BATCH ID</span>
+-            <span style={{ color: 'var(--green-bright)' }}>{info.batch_id || 'N/A'}</span>
++            <span style={{ color: 'var(--green-dim)' }}>PRODUCTION ID</span>
++            <span style={{ color: 'var(--green-bright)' }}>{info.production_id}</span>
+             <span style={{ color: 'var(--green-dim)' }}>PRODUCTION DATE</span>
+             <span style={{ color: 'var(--green-bright)' }}>{info.production_date || 'N/A'}</span>
+-            <span style={{ color: 'var(--green-dim)' }}>QC STATUS</span>
+-            <span
+-              style={{
+-                padding: '2px 8px',
+-                border: `1px solid ${qcPassed ? 'var(--green-bright)' : 'var(--amber)'}`,
+-                color: qcPassed ? 'var(--green-bright)' : 'var(--amber)',
+-                fontSize: '11px',
+-                fontWeight: 600,
+-                background: 'var(--bg-void)',
+-              }}
+-            >
+-              {qcPassed ? 'PASSED' : 'FAILED'}
+-            </span>
++            <span style={{ color: 'var(--green-dim)' }}>HARDWARE VERSION</span>
++            <span style={{ color: 'var(--green-bright)' }}>{info.hardware_version}</span>
+           </div>
+         )}
+       </div>
+diff --git a/src/hooks/useVersionMediation.ts b/src/hooks/useVersionMediation.ts
+index ae6549f..736feb2 100644
+--- a/src/hooks/useVersionMediation.ts
++++ b/src/hooks/useVersionMediation.ts
+@@ -1,7 +1,7 @@
+ import { useCallback, useState } from 'react';
+ import { invoke } from '@tauri-apps/api/core';
+ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+-import type { VersionMatchStatus } from '../components/modals';
++import { toVersionMatchStatus, type VersionMatchStatus } from '../components/modals';
+ 
+ export type Pm5FirmwareVariant = 'standard' | 'bwm';
+ 
+@@ -58,7 +58,7 @@ export function useVersionMediation(): UseVersionMediationReturn {
+     setIsProcessing(true);
+     setErrorMessage(null);
+     try {
+-      const result = await invoke<VersionMatchStatus>('evaluate_version_match', { port });
++      const result = toVersionMatchStatus(await invoke<unknown>('evaluate_version_match', { port }));
+       setStatus(result);
+ 
+       if (typeof result === 'object' && result !== null) {
+diff --git a/src/state/connectionMachine.ts b/src/state/connectionMachine.ts
+index 069544b..24907b9 100644
+--- a/src/state/connectionMachine.ts
++++ b/src/state/connectionMachine.ts
+@@ -4,7 +4,7 @@
+ 
+ import { setup, assign, fromPromise } from 'xstate';
+ import { invoke } from '@tauri-apps/api/core';
+-import type { VersionMatchStatus } from '../components/modals';
++import { toVersionMatchStatus, type VersionMatchStatus } from '../components/modals';
+ 
+ function stripSystemPaths(msg: string): string {
+   return msg.replace(/[A-Z]:\\[\w\\.-]+/gi, '[path]').replace(/\/(?:home|Users|tmp|var)\/[\w/.-]+/g, '[path]');
+@@ -75,7 +75,7 @@ export const connectionMachine = setup({
+     evaluateVersion: fromPromise<VersionMatchStatus, ConnectionContext>(async ({ input }) => {
+       if (!input.port) throw new Error('No device port available');
+       // Invoke Rust backend strict version comparison
+-      return invoke<VersionMatchStatus>('evaluate_version_match', { port: input.port });
++      return toVersionMatchStatus(await invoke<unknown>('evaluate_version_match', { port: input.port }));
+     }),
+     flashFirmware: fromPromise<void, ConnectionContext & { variant?: string }>(async ({ input }) => {
+       if (!input.port) throw new Error('No device port available');
