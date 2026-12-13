@@ -175,6 +175,11 @@ Not verified: the dialog in a running GUI and the commands against a real BWM.
 - cause (upstream): the splash screen restarted its whole timer schedule on every phase change, so it cycled between two phases and never ended by itself; the app, and with it the auto-connect, only went on after a key press or click. The timers run once now and the splash ends after about 7 s;
 - detection starts at once, behind the splash screen (the wizard state is mounted from the start). The auto-connect of the main view sees it running or finished and does not start a second one.
 
+`pkgs/phos5gui-ble-first-connect.patch`, the first BLE connect survives the macOS passkey prompt:
+
+- a `ble:` candidate gets 45 s instead of 9 s during detection, and the terminal says so ("If macOS asks for the BWM's passkey, enter it"). `ble:` ports are tried last, after USB and `tcp:`, and only if configured, so every other detection keeps its short timeout;
+- the error text for "no device answered" names the transport: with a `tcp:` or `ble:` port in play it gives Wi-Fi and BLE hints (device on, same network, passkey, one BLE client at a time) instead of PC mode advice; the terminal and the error screen drop the Windows-only steps (Device Manager, CH340, `proxmark3.exe`) on other systems.
+
 `tauri.conf.json` is changed at build time: no Windows sidecar and DLLs, only the chosen firmware and the capabilities manifest as resources. The FPGA image comes from the client's own resources.
 
 ## Updating

@@ -1,0 +1,257 @@
+diff --git a/src-tauri/src/commands/device.rs b/src-tauri/src/commands/device.rs
+index 9783d9b..9dd8821 100644
+--- a/src-tauri/src/commands/device.rs
++++ b/src-tauri/src/commands/device.rs
+@@ -4,6 +4,7 @@ use tauri::{AppHandle, State};
+ use crate::error::AppError;
+ use crate::logging;
+ use crate::pm3::connection;
++use crate::probe::transport;
+ use crate::state::{WizardAction, WizardMachine, WizardState};
+ 
+ /// Pull `CAPABILITIES_VERSION` out of the `hw version` banner.
+@@ -72,9 +73,18 @@ pub async fn detect_device(
+                         .to_string()
+                 }
+                 AppError::DeviceNotFound => {
+-                    "No Proxmark3 responded. If your device has a PC mode (iCopy-X and \
+-                     similar), switch it to PC mode first, then reconnect and retry."
+-                        .to_string()
++                    // A wireless port in play: say what applies to it, not the
++                    // USB-side advice (PC mode, Windows driver steps).
++                    let mut ports = transport::cli_ports();
++                    ports.extend(transport::configured_tcp_ports());
++                    let hints = transport::wireless_hints(&ports);
++                    if hints.is_empty() {
++                        "No Proxmark3 responded. If your device has a PC mode (iCopy-X and \
++                         similar), switch it to PC mode first, then reconnect and retry."
++                            .to_string()
++                    } else {
++                        format!("No Proxmark3 responded. {}", hints.join(" "))
++                    }
+                 }
+                 _ => "No Proxmark3 device found. Check your USB connection.".to_string(),
+             };
+diff --git a/src-tauri/src/pm3/connection.rs b/src-tauri/src/pm3/connection.rs
+index 35143e2..fea434c 100644
+--- a/src-tauri/src/pm3/connection.rs
++++ b/src-tauri/src/pm3/connection.rs
+@@ -142,6 +142,23 @@ const LONG_COMMAND_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+ /// A real PM3 responds to `hw version` in well under 2 seconds on a live port.
+ const DETECT_TIMEOUT: Duration = Duration::from_secs(3);
+ 
++/// Probe timeout of a `ble:` candidate. The first connect after BLE pairing was
++/// turned on makes the system ask for the BWM's passkey, and the client waits
++/// for it: with the tripled `DETECT_TIMEOUT` (9 s) detection gave up while the
++/// user was still typing it. Only a `ble:` port that is actually configured is
++/// affected, and it is tried last, after USB and `tcp:`, so everything else
++/// keeps its short timeout.
++const BLE_DETECT_TIMEOUT: Duration = Duration::from_secs(45);
++
++/// Probe timeout for `port` during device detection.
++fn detect_timeout_for(port: &str) -> Duration {
++    if transport::is_ble_port(port) {
++        BLE_DETECT_TIMEOUT
++    } else {
++        transport::scale_timeout(port, DETECT_TIMEOUT)
++    }
++}
++
+ /// Returns the ordered list of Tauri shell scope names to try when spawning the
+ /// PM3 binary. The first entry (`"proxmark3"`) resolves via PATH; subsequent
+ /// entries are platform-specific absolute paths registered in the shell scope.
+@@ -1622,6 +1639,18 @@ pub async fn detect_device(app: &AppHandle) -> Result<(String, String, String),
+             continue;
+         }
+ 
++        if transport::is_ble_port(port) {
++            emit_output(
++                app,
++                &format!(
++                    "[=] {} -- waiting up to {} s. If macOS asks for the BWM's passkey, enter it: the connection continues.",
++                    port,
++                    BLE_DETECT_TIMEOUT.as_secs()
++                ),
++                false,
++            );
++        }
++
+         match probe_port(app, port).await {
+             Ok(output) => {
+                 if let Some((model, firmware)) = parse_hw_version(&output) {
+@@ -1676,17 +1705,25 @@ pub async fn detect_device(app: &AppHandle) -> Result<(String, String, String),
+     }
+ 
+     emit_output(app, "[!!] No Proxmark3 found.", true);
+-    emit_output(
+-        app,
+-        "[=] Try a different USB cable (some are charge-only)",
+-        false,
+-    );
+-    emit_output(app, "[=] Check Device Manager for a COM port", false);
+-    emit_output(
+-        app,
+-        "[=] PM3 Easy: may need CH340 driver (wch-ic.com)",
+-        false,
+-    );
++    // USB hints only where USB is tried; the Windows ones only on Windows.
++    if candidates.iter().any(|p| !transport::is_wireless_port(p)) {
++        emit_output(
++            app,
++            "[=] Try a different USB cable (some are charge-only)",
++            false,
++        );
++        if cfg!(windows) {
++            emit_output(app, "[=] Check Device Manager for a COM port", false);
++            emit_output(
++                app,
++                "[=] PM3 Easy: may need CH340 driver (wch-ic.com)",
++                false,
++            );
++        }
++    }
++    for hint in transport::wireless_hints(&candidates) {
++        emit_output(app, &format!("[=] {hint}"), false);
++    }
+     Err(AppError::DeviceNotFound)
+ }
+ 
+@@ -1694,7 +1731,7 @@ pub async fn detect_device(app: &AppHandle) -> Result<(String, String, String),
+ /// Uses DETECT_TIMEOUT (3s) instead of the full PM3_COMMAND_TIMEOUT (30s)
+ /// so scanning 40 COM ports completes quickly.
+ async fn probe_port(app: &AppHandle, port: &str) -> Result<String, AppError> {
+-    let detect_timeout = transport::scale_timeout(port, DETECT_TIMEOUT);
++    let detect_timeout = detect_timeout_for(port);
+     // Probe the port under the same per-port lock used by command execution and
+     // direct serial queries. `detect_device` no longer holds a global lock, so a
+     // probe of COM5 does not block a command on COM4.
+@@ -1804,7 +1841,7 @@ pub async fn probe_device_with_fallback(
+         }
+     }
+ 
+-    let detect_timeout = transport::scale_timeout(port, DETECT_TIMEOUT);
++    let detect_timeout = detect_timeout_for(port);
+     // Layer 2: Spawn bundled client and capture stderr for capabilities mismatch
+     // The Layer 1 probe above already released the per-port lock; take it again so
+     // the fallback client spawn shares the exact same lock as direct serial I/O.
+@@ -2380,7 +2417,7 @@ mod tests {
+         is_safe_pm3_command_chain, is_t55xx_memory_cmd, pm3_error_line, rejected_command,
+         validate_interactive_command, ManagedPm5Session,
+     };
+-    use super::{acquire_port_lock, enumerated_or_fallback, only_probeable_ports, order_candidates, port_is_valid, wireless_candidate_score};
++    use super::{acquire_port_lock, detect_timeout_for, BLE_DETECT_TIMEOUT, DETECT_TIMEOUT, enumerated_or_fallback, only_probeable_ports, order_candidates, port_is_valid, wireless_candidate_score};
+     use crate::probe::transport;
+     use std::time::Duration;
+ 
+@@ -2424,6 +2461,16 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn only_a_ble_port_gets_the_long_detect_timeout() {
++        use std::time::Duration;
++        assert_eq!(detect_timeout_for("ble:Proxmark5"), BLE_DETECT_TIMEOUT);
++        assert!(BLE_DETECT_TIMEOUT >= Duration::from_secs(30));
++        // USB and tcp: keep their short probe timeouts.
++        assert_eq!(detect_timeout_for("/dev/cu.usbmodem1101"), DETECT_TIMEOUT);
++        assert!(detect_timeout_for("tcp:Proxmark5.local:18888") < BLE_DETECT_TIMEOUT);
++    }
++
+     #[test]
+     fn detection_skips_ports_that_cannot_be_a_pm3_but_keeps_usb_serial_ports() {
+         let listed = [
+diff --git a/src-tauri/src/probe/transport.rs b/src-tauri/src/probe/transport.rs
+index 0401923..e0adb38 100644
+--- a/src-tauri/src/probe/transport.rs
++++ b/src-tauri/src/probe/transport.rs
+@@ -246,6 +246,30 @@ pub fn parse_wireless_port_list(list: &str) -> Vec<String> {
+     out
+ }
+ 
++/// Troubleshooting hints for the `tcp:` and `ble:` ports among `ports`, one
++/// line each. Empty if there are none. USB hints (cable, driver) say nothing
++/// about a wireless link, so these stand in for them there.
++pub fn wireless_hints(ports: &[String]) -> Vec<String> {
++    let mut hints = Vec::new();
++    if ports.iter().any(|p| is_network_port(p)) {
++        hints.push(
++            "Wi-Fi: the BWM must be switched on and in the same network as this computer; check the address in tcp-ports."
++                .to_string(),
++        );
++    }
++    if ports.iter().any(|p| is_ble_port(p)) {
++        hints.push(
++            "BLE: the BWM must be switched on and in range. If macOS asks for its passkey, enter it, then retry."
++                .to_string(),
++        );
++        hints.push(
++            "BLE: the BWM takes one BLE client at a time; close other apps or sessions using it."
++                .to_string(),
++        );
++    }
++    hints
++}
++
+ /// Path of the `tcp-ports` file: `$XDG_CONFIG_HOME/phos5gui/tcp-ports`, else
+ /// `$HOME/.config/phos5gui/tcp-ports`. macOS uses the same `~/.config` layout
+ /// (not `~/Library/Application Support`), so one documented path works on
+@@ -887,6 +911,19 @@ mod tests {
+         assert_eq!(p(None, Some("")), None);
+     }
+ 
++    #[test]
++    fn wireless_hints_name_only_the_transports_in_use() {
++        assert!(wireless_hints(&["/dev/ttyACM0".to_string()]).is_empty());
++        let tcp = wireless_hints(&["tcp:pm5.local:18888".to_string()]);
++        assert!(tcp.iter().all(|h| h.starts_with("Wi-Fi")) && !tcp.is_empty());
++        let ble = wireless_hints(&["ble:Proxmark5".to_string()]);
++        assert!(ble.iter().all(|h| h.starts_with("BLE")) && !ble.is_empty());
++        let both = wireless_hints(&["tcp:pm5.local:18888".to_string(), "ble:Proxmark5".to_string()]);
++        assert_eq!(both.len(), tcp.len() + ble.len());
++        // None of them is a Windows-only step.
++        assert!(both.iter().all(|h| !h.contains("Device Manager") && !h.contains("CH340")));
++    }
++
+     #[test]
+     fn tcp_ports_file_allows_comments_and_merges_with_env() {
+         let file = "# my BWM\ntcp:192.168.1.77:18888  # kitchen\n\ntcp:pm5-lab.local:9000\nbogus\n";
+diff --git a/src/components/wizard/ErrorStep.tsx b/src/components/wizard/ErrorStep.tsx
+index e4e18aa..45e7bad 100644
+--- a/src/components/wizard/ErrorStep.tsx
++++ b/src/components/wizard/ErrorStep.tsx
+@@ -31,19 +31,31 @@ function getRetryLabel(action: RecoveryAction | null | undefined, source?: strin
+   }
+ }
+ 
++const IS_WINDOWS = typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent);
++
++// USB hints; the driver and antivirus steps only exist on Windows.
+ const DETECT_HINTS = [
+   'Try a different USB cable (some cables are charge-only)',
+-  'Check Device Manager for a COM port (Ports section)',
+-  'PM3 Easy may need CH340 driver — download from wch-ic.com',
+-  'Antivirus may block proxmark3.exe — add it to exceptions',
++  ...(IS_WINDOWS
++    ? [
++        'Check Device Manager for a COM port (Ports section)',
++        'PM3 Easy may need CH340 driver — download from wch-ic.com',
++        'Antivirus may block proxmark3.exe — add it to exceptions',
++      ]
++    : []),
+ ];
+ 
++// The backend puts its own "Wi-Fi: ..." / "BLE: ..." hints into the message when
++// a wireless port was tried; USB advice would only mislead there.
++const WIRELESS_HINT_RE = /(^|\s)(Wi-Fi|BLE):/;
++
+ export function ErrorStep({ message, recoverable, recoveryAction, errorSource, onRetry, onRetryWrite, onBack, onReset }: ErrorStepProps) {
+   const sfx = useSfx();
+ 
+   const displayMessage = message || 'An unexpected error occurred.';
+   const retryLabel = getRetryLabel(recoveryAction, errorSource);
+-  const showDetectHints = errorSource === 'detect' && !message?.includes('firmware');
++  const showDetectHints =
++    errorSource === 'detect' && !message?.includes('firmware') && !WIRELESS_HINT_RE.test(message ?? '');
+   // A write/blank failure gets a dedicated retry that re-attempts the write with
+   // the source card intact. Every other recoverable failure keeps the generic
+   // retry path.
