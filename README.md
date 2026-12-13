@@ -141,6 +141,19 @@ Not verified: the dialog in a running GUI, the commands against a real BWM and w
 - `pm5 bwm ble pairing` and `pm5 bwm ble status` run as one-shot clients with `--incognito` before `-f`, because one carries the PIN and the other prints it. The GUI blanks the PIN in its session log, the terminal panel and error messages: the `-k`/`--key` value of `pm5 bwm ble pairing` and the passkey in the status output. `-k` of other commands (card keys) is left alone. The status returned to the frontend holds no PIN, only whether it is the factory one.
 Not verified: the dialog in a running GUI and the commands against a real BWM.
 
+`pkgs/phos5gui-card-blink.patch`, a short LED blink when a scan finds a card (on top of the ble-pairing patch, last in the chain):
+
+- when a scan finds a card, the PM5's RGB LED flashes green three times (`CMD_PM5_RGB_SET`, `[0, 255, 0]`, 200 ms on, then `[0, 0, 0]` for 150 ms), about 1 s in all. `[0, 0, 0]` hands the LED back to the firmware, so the pause shows the firmware's own colour, and the sequence always ends with it, also after an error;
+- over `tcp:` the BWM serves one client at a time and may still hold the connection of the `proxmark3` client that just ran the scan. The blink therefore keeps trying for about 2 s (pauses of 100 ms, doubling up to 400 ms) while the port lock is taken or the connection fails, as long as no flash has been acknowledged. Over USB it does not wait. A taken lock or a session client on the port still means no blink;
+- a failed or skipped blink is written to the session log (and to the `debug` log, `RUST_LOG=debug`, since the app now installs a logger that reads `RUST_LOG`);
+- only the scan wizard blinks (the place where the GUI decides "card found"); reads from the other tabs do not;
+- off by default (opt-in), because it touches the PM5 without being asked. It only ever touches a PM5, over USB or `tcp:` (the BWM answers the same frames over Wi-Fi; never over `ble:`, which is a single slow link), sends nothing to other devices and nothing while a `proxmark3` client uses the port: neither while the port lock is taken nor while the interactive session's client has the port open. A failed blink is only logged and never changes the scan result;
+- on with a file `$XDG_CONFIG_HOME/phos5gui/card-blink` (else `~/.config/phos5gui/card-blink`, on macOS too) whose first word is `on` (`1`, `true`, `yes` and `enabled` work too; `#` starts a comment). Without the file, with an empty file or with any other word it stays off; delete the file or write `off` to switch it off again:
+  ```sh
+  mkdir -p ~/.config/phos5gui
+  echo on > ~/.config/phos5gui/card-blink
+  ```
+
 `tauri.conf.json` is changed at build time: no Windows sidecar and DLLs, only the chosen firmware and the capabilities manifest as resources. The FPGA image comes from the client's own resources.
 
 ## Updating
