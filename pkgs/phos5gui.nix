@@ -145,7 +145,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
   # and adds no crates.
   #
   # The card-blink patch makes the PM5's LED flash green three times when a
-  # scan finds a card (USB and tcp:, opt-in: on with
+  # scan finds a card (USB, tcp: and, with the card-blink-ble patch, ble:; opt-in: on with
   # `on` in $XDG_CONFIG_HOME/phos5gui/card-blink), see README. It applies on top of the ble-pairing patch, the last of the chain.
   # The port-flag patch: phosphor: --port flag for the device port, see README. On top of the previous patch, no new crates.
   # The upstream-sync patch: version check and dead parsers, see README. On top of the previous patch, no new crates.
@@ -154,6 +154,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
   # The ble-first-connect patch: first BLE connect while macOS asks for the PIN, see README. On top of the previous patch, no new crates.
   # The quiet-logs patch: session log once, quiet relay clients, see README. On top of the previous patch, no new crates.
   # The tcp-resolve-once patch: resolve the tcp: host name once per app start, see README. On top of the previous patch, no new crates.
+  # The card-blink-ble patch: card-found blink over BLE, see README. On top of the previous patch, no new crates.
   patches = [
     ./phos5gui-unix.patch
     ./phos5gui-tcp-transport.patch
@@ -170,6 +171,7 @@ rustPlatform.buildRustPackage (finalAttrs: {
     ./phos5gui-ble-first-connect.patch
     ./phos5gui-quiet-logs.patch
     ./phos5gui-tcp-resolve-once.patch
+    ./phos5gui-card-blink-ble.patch
   ];
 
   cargoRoot = "src-tauri";
