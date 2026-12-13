@@ -1,0 +1,1215 @@
+diff --git a/src-tauri/src/commands/pm5.rs b/src-tauri/src/commands/pm5.rs
+index e830099..c1d522b 100644
+--- a/src-tauri/src/commands/pm5.rs
++++ b/src-tauri/src/commands/pm5.rs
+@@ -7,6 +7,7 @@ use crate::pm5::hardware::{parse_factory_info, AntennaStatus, FactoryInfo};
+ use crate::pm5::rgb_power::{PowerStatus, RgbStatus};
+ use crate::pm5::update_pipeline::{self, UpdateCheckResult};
+ use crate::pm5::wifi::{self, BlePairing, LinkKind, WifiReport};
++use crate::pm5::ble_pairing::{self, BleStatus, ChangeResult, PairingAction};
+ use crate::probe::ng_protocol;
+ use tauri::{AppHandle, State};
+ 
+@@ -207,30 +208,50 @@ pub async fn bwm_ble_pairing(app: AppHandle, port: String) -> Result<BlePairing,
+ /// `logging::redact_secrets`). While the client runs, the argument list is
+ /// visible to other local users of this Mac (`ps`).
+ ///
+-/// Over BLE the link is unencrypted unless the BWM requires pairing. The call
+-/// is refused unless the BWM does, or the user has acknowledged the risk in the
+-/// dialog. The BWM is asked here, not trusted from the frontend.
++/// Over BLE the link is unencrypted unless the BWM requires pairing, so the
++/// setup is refused then, with no override (tioan/nix-phos5gui#23). The BWM is
++/// asked here, not trusted from the frontend; a state that cannot be read
++/// counts as "not required".
+ #[tauri::command]
+ pub async fn bwm_wifi_start(
+     app: AppHandle,
+     port: String,
+     ssid: String,
+     pwd: String,
+-    acknowledge_ble: bool,
+ ) -> Result<WifiReport, String> {
+-    if wifi::link_kind(&port) == LinkKind::Ble
+-        && !acknowledge_ble
+-        && wifi::ble_pairing(&app, &port).await? != BlePairing::Required
+-    {
+-        return Err(
+-            "The BLE link is not encrypted unless the BWM requires pairing: the Wi-Fi password could be read by anyone nearby. \
+-             Use USB, require pairing first (`pm5 bwm ble pairing --on -k <pin>`), or confirm that you accept this."
+-                .to_string(),
+-        );
++    let link = wifi::link_kind(&port);
++    if link == LinkKind::Ble {
++        let pairing = wifi::ble_pairing(&app, &port)
++            .await
++            .unwrap_or(BlePairing::Unknown);
++        wifi::check_setup_allowed(link, pairing).map_err(|e| e.to_string())?;
+     }
+     wifi::execute(&app, &port, wifi::Action::Up { ssid: &ssid, pwd: &pwd }).await
+ }
+ 
++/// The BWM's BLE settings (`pm5 bwm ble status`): pairing, whether the PIN is
++/// the factory one, bonded devices. The PIN itself is never returned.
++#[tauri::command]
++pub async fn bwm_ble_status(app: AppHandle, port: String) -> Result<BleStatus, String> {
++    ble_pairing::read_status(&app, &port).await
++}
++
++/// Turn BLE pairing on with a PIN, change the PIN, turn pairing off or forget
++/// the bonded devices, then read the state back. Which of these may run over
++/// a `ble:` link is decided in `ble_pairing::check_allowed` against the BWM's
++/// own answer. `confirmed` is the user's consent for turning pairing off or
++/// forgetting bonds over a paired BLE link.
++#[tauri::command]
++pub async fn bwm_ble_pairing_change(
++    app: AppHandle,
++    port: String,
++    action: PairingAction,
++    pin: Option<String>,
++    confirmed: bool,
++) -> Result<ChangeResult, String> {
++    ble_pairing::change(&app, &port, action, pin.as_deref(), confirmed).await
++}
++
+ /// Ask the BWM for its Wi-Fi state and IP (`pm5 bwm wifi status`).
+ #[tauri::command]
+ pub async fn bwm_wifi_status(app: AppHandle, port: String) -> Result<WifiReport, String> {
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index 42846f5..fb0bbf7 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -180,6 +180,8 @@ pub fn run() {
+             commands::pm5::pm5_session_stop,
+             commands::pm5::bwm_wifi_link,
+             commands::pm5::bwm_ble_pairing,
++            commands::pm5::bwm_ble_status,
++            commands::pm5::bwm_ble_pairing_change,
+             commands::pm5::bwm_wifi_start,
+             commands::pm5::bwm_wifi_status,
+             commands::pm5::bwm_wifi_stop,
+diff --git a/src-tauri/src/logging.rs b/src-tauri/src/logging.rs
+index 2fbb16b..a317c51 100644
+--- a/src-tauri/src/logging.rs
++++ b/src-tauri/src/logging.rs
+@@ -276,12 +276,31 @@ static SECRET_ARG_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::n
+     regex::Regex::new(r#"(--pwd(?:=|\s+))("[^"]*"|'[^']*'|\S+)"#).expect("bad secret regex")
+ });
+ 
+-/// Replace the value of `--pwd` (the Wi-Fi password of `pm5 bwm wifi on`) with
+-/// `***`, quoted or not. The log, the terminal panel and error messages all
+-/// quote commands, so the one place that knows what a secret looks like is
+-/// here, at the sinks, rather than at every call site.
++// `-k`/`--key` is the BLE PIN only in `pm5 bwm ble pairing`; elsewhere (`hf mf
++// ... -k`) it is a card key the log is meant to show, so only that command's
++// value is blanked. A placeholder like `<6 digits>` in the client's hints is
++// left alone.
++static PAIRING_KEY_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
++    regex::Regex::new(r#"(pm5 bwm ble pairing\b[^\n]*?(?:-k|--key)(?:=|\s+))("[^"]*"|'[^']*'|[^\s<]\S*)"#)
++        .expect("bad pairing key regex")
++});
++
++// `pm5 bwm ble status` prints the PIN: `Pairing... required, passkey 482913`,
++// with colour codes around the digits.
++static PASSKEY_OUT_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
++    regex::Regex::new(r"(?i)(passkey\s+(?:\x1b\[[0-9;]*m)*)[0-9]{6}").expect("bad passkey regex")
++});
++
++/// Blank the secrets the GUI can send or read back, quoted or not: the value
++/// of `--pwd` (Wi-Fi password of `pm5 bwm wifi on`), the `-k`/`--key` value of
++/// `pm5 bwm ble pairing` (BLE PIN) and the PIN that `pm5 bwm ble status`
++/// prints. The log, the terminal panel and error messages all quote commands
++/// and output, so the one place that knows what a secret looks like is here,
++/// at the sinks, rather than at every call site.
+ pub fn redact_secrets(text: &str) -> String {
+-    SECRET_ARG_RE.replace_all(text, "${1}***").into_owned()
++    let text = SECRET_ARG_RE.replace_all(text, "${1}***");
++    let text = PAIRING_KEY_RE.replace_all(&text, "${1}***");
++    PASSKEY_OUT_RE.replace_all(&text, "${1}******").into_owned()
+ }
+ 
+ fn write_raw(text: &str) {
+@@ -438,6 +457,44 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn redacts_the_ble_pin_in_commands_and_status_output() {
++        let cases = [
++            ("pm5 bwm ble pairing --on -k 482913", "pm5 bwm ble pairing --on -k ***"),
++            ("pm5 bwm ble pairing -k 482913", "pm5 bwm ble pairing -k ***"),
++            ("pm5 bwm ble pairing --key=482913 --on", "pm5 bwm ble pairing --key=*** --on"),
++            (
++                "[+] execute command from commandline: pm5 bwm ble pairing --on -k \"482913\"",
++                "[+] execute command from commandline: pm5 bwm ble pairing --on -k ***",
++            ),
++            (
++                "[=] Pairing............. required, passkey 482913",
++                "[=] Pairing............. required, passkey ******",
++            ),
++            (
++                "[=] Pairing............. \x1b[32mrequired\x1b[0m, passkey \x1b[33m482913\x1b[0m",
++                "[=] Pairing............. \x1b[32mrequired\x1b[0m, passkey \x1b[33m******\x1b[0m",
++            ),
++        ];
++        for (input, expected) in cases {
++            let out = redact_secrets(input);
++            assert_eq!(out, expected);
++            assert!(!out.contains("482913"));
++        }
++    }
++
++    #[test]
++    fn leaves_card_keys_and_pin_placeholders_alone() {
++        for text in [
++            "hf mf rdbl --blk 0 -k FFFFFFFFFFFF",
++            "hf mfdes info -k 00000000000000000000000000000000",
++            "Hint: To change the passkey, use `pm5 bwm ble pairing -k <6 digits>`",
++            "pm5 bwm ble pairing --off",
++        ] {
++            assert_eq!(redact_secrets(text), text);
++        }
++    }
++
+     #[test]
+     fn leaves_text_without_a_password_untouched() {
+         let text = "pm5 bwm wifi on --ssid \"Home\" --udp\nlf t55xx detect";
+diff --git a/src-tauri/src/pm3/connection.rs b/src-tauri/src/pm3/connection.rs
+index 6bebde3..8dc1dee 100644
+--- a/src-tauri/src/pm3/connection.rs
++++ b/src-tauri/src/pm3/connection.rs
+@@ -280,11 +280,18 @@ pub async fn run_t55xx_memory_command(
+ 
+ /// Whether a command must not reach the client's history and session log.
+ ///
+-/// `pm5 bwm wifi on` carries the Wi-Fi password (`--pwd`). The client writes
+-/// every command line to `history.txt` and to its session log in its state
+-/// directory; `--incognito` stops both.
++/// The client writes every command line to `history.txt` and every command
++/// with its output to its session log in its state directory; `--incognito`
++/// stops both. That matters for:
++/// - `pm5 bwm wifi on`, which carries the Wi-Fi password (`--pwd`);
++/// - `pm5 bwm ble pairing`, which carries the BLE PIN (`-k`);
++/// - `pm5 bwm ble status`, whose output prints the BLE PIN.
+ fn needs_incognito(cmd: &str) -> bool {
+-    cmd.contains("--pwd") || cmd.trim_start().starts_with("pm5 bwm wifi on")
++    let cmd = cmd.trim_start();
++    cmd.contains("--pwd")
++        || cmd.starts_with("pm5 bwm wifi on")
++        || cmd.starts_with("pm5 bwm ble pairing")
++        || cmd.starts_with("pm5 bwm ble status")
+ }
+ 
+ /// The arguments of a one-shot client run, `proxmark3 -p <port> -f -c <cmd>`.
+@@ -293,7 +300,7 @@ fn needs_incognito(cmd: &str) -> bool {
+ /// order, and with `-f --incognito` a log file is still created (checked on
+ /// hardware, nixlab#1216). Every one-shot spawn builds its arguments here, so
+ /// no path can forget it.
+-fn one_shot_args<'a>(port: &'a str, cmd: &'a str) -> Vec<&'a str> {
++pub(crate) fn one_shot_args<'a>(port: &'a str, cmd: &'a str) -> Vec<&'a str> {
+     let mut args = Vec::with_capacity(6);
+     if needs_incognito(cmd) {
+         args.push("--incognito");
+@@ -2375,7 +2382,7 @@ mod tests {
+ 
+     #[test]
+     fn other_commands_keep_their_arguments() {
+-        for cmd in ["hw version", "pm5 bwm wifi status", "pm5 bwm wifi off", "pm5 bwm ble status"] {
++        for cmd in ["hw version", "pm5 bwm wifi status", "pm5 bwm wifi off", "pm5 bwm ble forget --all", "hf mf rdbl --blk 0 -k FFFFFFFFFFFF"] {
+             assert_eq!(
+                 super::one_shot_args("/dev/cu.usbmodem1", cmd),
+                 ["-p", "/dev/cu.usbmodem1", "-f", "-c", cmd]
+diff --git a/src-tauri/src/pm5/ble_pairing.rs b/src-tauri/src/pm5/ble_pairing.rs
+new file mode 100644
+index 0000000..2dd9131
+--- /dev/null
++++ b/src-tauri/src/pm5/ble_pairing.rs
+@@ -0,0 +1,459 @@
++//! BLE pairing of the PM5 BWM: read `pm5 bwm ble status`, turn pairing on or
++//! off, set the passkey (PIN) and forget bonded devices.
++//!
++//! The commands are the client's (`client/src/cmdbwm.c` of proxmark3 df01f8a,
++//! shipped by nix-proxmark5 v0.2.0 on): `pm5 bwm ble pairing --on|--off|-k <pin>`
++//! and `pm5 bwm ble forget --all`. The passkey is exactly six digits; the
++//! factory passkey is 123456. A change of on/off restarts the BWM's BLE stack,
++//! which drops a connected BLE client.
++//!
++//! Over which link a change is allowed (owner decision, tioan/nix-phos5gui#22
++//! and #23):
++//! - USB and `tcp:`: everything.
++//! - `ble:` with pairing required (the link is encrypted): changing the PIN.
++//!   Turning pairing off or forgetting bonded devices only after an explicit
++//!   confirmation, because the link then is unencrypted or may drop.
++//! - `ble:` with pairing not required or unknown: no PIN may cross the link,
++//!   so setting a PIN or turning pairing on is refused. Turning it off or
++//!   forgetting bonds carries no secret and stays allowed.
++//!
++//! The PIN is a secret like the Wi-Fi password: the client runs one-shot with
++//! `--incognito` (see `connection::one_shot_args`), and the GUI's sinks blank
++//! it (see `logging::redact_secrets`). `pm5 bwm ble status` prints the PIN, so
++//! it runs incognito as well and the PIN is never passed to the frontend.
++//!
++//! Everything here is pure except the two async functions at the end.
++
++use std::sync::LazyLock;
++use std::time::Duration;
++
++use regex::Regex;
++use serde::{Deserialize, Serialize};
++use tauri::AppHandle;
++
++use crate::logging::redact_secrets;
++use crate::pm3::connection;
++use crate::pm3::output_parser::strip_ansi;
++use crate::pm5::wifi::{self, BlePairing, LinkKind};
++
++/// The client's passkey: exactly six ASCII digits.
++const PIN_LEN: usize = 6;
++/// The factory passkey, printed by the client as "( default )".
++const FACTORY_PIN: &str = "123456";
++/// `ble_action` waits up to 8 s per module round trip; `--on -k` takes two,
++/// plus the restart of the BLE stack.
++const CHANGE_TIMEOUT: Duration = Duration::from_secs(30);
++const STATUS_TIMEOUT: Duration = Duration::from_secs(15);
++
++/// What the user asked for.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
++#[serde(rename_all = "snake_case")]
++pub enum PairingAction {
++    /// `pm5 bwm ble pairing --on -k <pin>`: require pairing with this PIN.
++    On,
++    /// `pm5 bwm ble pairing -k <pin>`: change the PIN only.
++    SetPin,
++    /// `pm5 bwm ble pairing --off`: open access again.
++    Off,
++    /// `pm5 bwm ble forget --all`: remove all bonded devices.
++    ForgetAll,
++}
++
++impl PairingAction {
++    fn needs_pin(self) -> bool {
++        matches!(self, PairingAction::On | PairingAction::SetPin)
++    }
++}
++
++/// Why a PIN cannot be sent. Never carries the value: the message ends up in
++/// the UI and the log.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum PinError {
++    Missing,
++    NotSixDigits,
++    FactoryPin,
++}
++
++impl std::fmt::Display for PinError {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            PinError::Missing => write!(f, "Enter a PIN."),
++            PinError::NotSixDigits => write!(f, "The PIN must be exactly 6 digits (0-9)."),
++            PinError::FactoryPin => write!(
++                f,
++                "123456 is the factory PIN that everyone knows. Choose another one."
++            ),
++        }
++    }
++}
++
++/// Exactly six ASCII digits, as the client checks (`isdigit`, length 6), and
++/// not the factory PIN. Digits only also rules out `;`, quotes, spaces and
++/// control characters, so the PIN needs no quoting on the command line.
++pub fn validate_pin(pin: &str) -> Result<(), PinError> {
++    if pin.is_empty() {
++        return Err(PinError::Missing);
++    }
++    if pin.len() != PIN_LEN || !pin.bytes().all(|b| b.is_ascii_digit()) {
++        return Err(PinError::NotSixDigits);
++    }
++    if pin == FACTORY_PIN {
++        return Err(PinError::FactoryPin);
++    }
++    Ok(())
++}
++
++/// The client command for `action`. `pin` is only used (and required) for
++/// `On` and `SetPin`.
++pub fn build_command(action: PairingAction, pin: Option<&str>) -> Result<String, PinError> {
++    let pin = if action.needs_pin() {
++        let pin = pin.ok_or(PinError::Missing)?;
++        validate_pin(pin)?;
++        Some(pin)
++    } else {
++        None
++    };
++    Ok(match (action, pin) {
++        (PairingAction::On, Some(pin)) => format!("pm5 bwm ble pairing --on -k {pin}"),
++        (PairingAction::SetPin, Some(pin)) => format!("pm5 bwm ble pairing -k {pin}"),
++        (PairingAction::Off, _) => "pm5 bwm ble pairing --off".to_string(),
++        (PairingAction::ForgetAll, _) => "pm5 bwm ble forget --all".to_string(),
++        (PairingAction::On | PairingAction::SetPin, None) => return Err(PinError::Missing),
++    })
++}
++
++/// Why a change is refused over this link.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum PolicyError {
++    /// A PIN would cross an unencrypted BLE link.
++    PinOverOpenBle,
++    /// Off or forget over a paired BLE link without the user's confirmation.
++    NeedsConfirmation(PairingAction),
++}
++
++impl std::fmt::Display for PolicyError {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            PolicyError::PinOverOpenBle => write!(
++                f,
++                "The BWM does not require pairing (or its state could not be read), so this Bluetooth LE link is not encrypted \
++                 and the PIN would cross it in clear. Set the PIN over USB or Wi-Fi (tcp:)."
++            ),
++            PolicyError::NeedsConfirmation(PairingAction::Off) => write!(
++                f,
++                "Turning pairing off over Bluetooth LE leaves this link unencrypted and restarts the BWM's BLE stack, \
++                 which drops the connection. Confirm it first."
++            ),
++            PolicyError::NeedsConfirmation(_) => write!(
++                f,
++                "Forgetting the bonded devices over Bluetooth LE also removes this Mac, so the link may drop and the Mac \
++                 has to pair again. Confirm it first."
++            ),
++        }
++    }
++}
++
++/// Whether `action` may run over `link`, given the BWM's pairing state. Only a
++/// `ble:` link is restricted; see the module doc for the rules.
++pub fn check_allowed(
++    link: LinkKind,
++    pairing: BlePairing,
++    action: PairingAction,
++    confirmed: bool,
++) -> Result<(), PolicyError> {
++    if link != LinkKind::Ble {
++        return Ok(());
++    }
++    let encrypted = pairing == BlePairing::Required;
++    match action {
++        PairingAction::On | PairingAction::SetPin if !encrypted => Err(PolicyError::PinOverOpenBle),
++        PairingAction::On | PairingAction::SetPin => Ok(()),
++        PairingAction::Off | PairingAction::ForgetAll if encrypted && !confirmed => {
++            Err(PolicyError::NeedsConfirmation(action))
++        }
++        PairingAction::Off | PairingAction::ForgetAll => Ok(()),
++    }
++}
++
++/// The BWM's BLE settings as the dialog shows them. The PIN itself is never
++/// part of it: the client prints it, the GUI only says whether it is the
++/// factory one.
++#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
++pub struct BleStatus {
++    pub pairing: BlePairing,
++    /// `Some(true)` when the PIN is the factory 123456.
++    pub factory_pin: Option<bool>,
++    /// `None` when the firmware does not report bonds.
++    pub bonded_count: Option<u32>,
++    /// `None` on a BWM firmware without the BLE on/off switch.
++    pub enabled: Option<bool>,
++    /// The link the status was read over.
++    pub link: LinkKind,
++}
++
++// Lines of `ble_print_status` in `cmdbwm.c`, anchored on the `[x]` prefix so a
++// device name cannot fake them.
++static BLE_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
++    Regex::new(r"^\s*\[[^\]]*\]\s*BLE\.{2,}\s*(\S+)").expect("bad BLE line regex")
++});
++static PAIRING_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
++    Regex::new(r"^\s*\[[^\]]*\]\s*Pairing\.{2,}\s*(not required|required)\b(.*)$")
++        .expect("bad pairing line regex")
++});
++static BONDED_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
++    Regex::new(r"^\s*\[[^\]]*\]\s*Bonded devices\.{2,}\s*(\d+)").expect("bad bonded line regex")
++});
++
++/// Read the BLE settings from the output of `pm5 bwm ble status`.
++pub fn parse_ble_status(output: &str, link: LinkKind) -> BleStatus {
++    let clean = strip_ansi(output);
++    let mut status = BleStatus {
++        pairing: BlePairing::Unknown,
++        factory_pin: None,
++        bonded_count: None,
++        enabled: None,
++        link,
++    };
++    for line in clean.lines() {
++        if let Some(caps) = PAIRING_LINE_RE.captures(line) {
++            if &caps[1] == "required" {
++                status.pairing = BlePairing::Required;
++                status.factory_pin = Some(caps[2].contains("( default )"));
++            } else {
++                status.pairing = BlePairing::NotRequired;
++                status.factory_pin = None;
++            }
++        } else if let Some(caps) = BONDED_LINE_RE.captures(line) {
++            status.bonded_count = caps[1].parse().ok();
++        } else if let Some(caps) = BLE_LINE_RE.captures(line) {
++            // "off ( USB/WiFi only )", "on, connected", or the bare state on a
++            // firmware without the switch (then "( BWM firmware w/o ...").
++            let rest = &line[caps.get(1).map_or(0, |m| m.start())..];
++            status.enabled = if rest.contains("w/o the on/off switch") {
++                None
++            } else if caps[1].starts_with("off") {
++                Some(false)
++            } else if caps[1].starts_with("on") {
++                Some(true)
++            } else {
++                None
++            };
++        }
++    }
++    status
++}
++
++/// What a change returns to the dialog.
++#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
++pub struct ChangeResult {
++    /// The state read back after the change; `None` if it could not be read
++    /// (over BLE the link drops when pairing is switched on or off).
++    pub status: Option<BleStatus>,
++    /// Why `status` is missing, if it is.
++    pub reread_error: Option<String>,
++}
++
++/// Read `pm5 bwm ble status` over `port`. Runs incognito, because the client
++/// prints the PIN in it.
++pub async fn read_status(app: &AppHandle, port: &str) -> Result<BleStatus, String> {
++    let link = wifi::link_kind(port);
++    match connection::run_command_with_timeout(app, port, wifi::BLE_STATUS_COMMAND, STATUS_TIMEOUT)
++        .await
++    {
++        Ok(output) => Ok(parse_ble_status(&output, link)),
++        Err(e) => Err(redact_secrets(&e.to_string())),
++    }
++}
++
++/// Run `action` over `port` after checking the link rules against the BWM's
++/// own answer (never against what the frontend believes), then read the
++/// state back.
++pub async fn change(
++    app: &AppHandle,
++    port: &str,
++    action: PairingAction,
++    pin: Option<&str>,
++    confirmed: bool,
++) -> Result<ChangeResult, String> {
++    let cmd = build_command(action, pin).map_err(|e| e.to_string())?;
++    let link = wifi::link_kind(port);
++    if link == LinkKind::Ble {
++        let pairing = read_status(app, port).await?.pairing;
++        check_allowed(link, pairing, action, confirmed).map_err(|e| e.to_string())?;
++    }
++    connection::run_command_with_timeout(app, port, &cmd, CHANGE_TIMEOUT)
++        .await
++        .map_err(|e| redact_secrets(&e.to_string()))?;
++    Ok(match read_status(app, port).await {
++        Ok(status) => ChangeResult {
++            status: Some(status),
++            reread_error: None,
++        },
++        Err(e) => ChangeResult {
++            status: None,
++            reread_error: Some(e),
++        },
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const ALL: [PairingAction; 4] = [
++        PairingAction::On,
++        PairingAction::SetPin,
++        PairingAction::Off,
++        PairingAction::ForgetAll,
++    ];
++
++    #[test]
++    fn pin_must_be_six_digits_and_not_the_factory_one() {
++        assert_eq!(validate_pin("482913"), Ok(()));
++        assert_eq!(validate_pin("000000"), Ok(()));
++        assert_eq!(validate_pin(""), Err(PinError::Missing));
++        for bad in ["12345", "1234567", "12a456", "12 456", "12;456", "١٢٣٤٥٦", "12345\n", "-12345", "12'456"] {
++            assert_eq!(validate_pin(bad), Err(PinError::NotSixDigits), "{bad:?}");
++        }
++        assert_eq!(validate_pin("123456"), Err(PinError::FactoryPin));
++    }
++
++    #[test]
++    fn pin_errors_never_contain_the_value() {
++        for pin in ["98765", "987654321", "123456"] {
++            let msg = validate_pin(pin).unwrap_err().to_string();
++            assert!(!msg.contains(pin) || pin == FACTORY_PIN, "{msg}");
++        }
++    }
++
++    #[test]
++    fn builds_the_client_commands() {
++        assert_eq!(
++            build_command(PairingAction::On, Some("482913")).unwrap(),
++            "pm5 bwm ble pairing --on -k 482913"
++        );
++        assert_eq!(
++            build_command(PairingAction::SetPin, Some("482913")).unwrap(),
++            "pm5 bwm ble pairing -k 482913"
++        );
++        assert_eq!(build_command(PairingAction::Off, None).unwrap(), "pm5 bwm ble pairing --off");
++        assert_eq!(build_command(PairingAction::ForgetAll, None).unwrap(), "pm5 bwm ble forget --all");
++        // A PIN given with off/forget is not sent anywhere.
++        assert_eq!(
++            build_command(PairingAction::Off, Some("482913")).unwrap(),
++            "pm5 bwm ble pairing --off"
++        );
++    }
++
++    #[test]
++    fn on_and_set_pin_need_a_valid_pin() {
++        for action in [PairingAction::On, PairingAction::SetPin] {
++            assert_eq!(build_command(action, None), Err(PinError::Missing));
++            assert_eq!(build_command(action, Some("12;lf")), Err(PinError::NotSixDigits));
++            assert_eq!(build_command(action, Some("123456")), Err(PinError::FactoryPin));
++        }
++    }
++
++    #[test]
++    fn pairing_commands_run_incognito_before_the_f_flag() {
++        for cmd in [
++            build_command(PairingAction::On, Some("482913")).unwrap(),
++            build_command(PairingAction::SetPin, Some("482913")).unwrap(),
++            wifi::BLE_STATUS_COMMAND.to_string(),
++        ] {
++            let args = connection::one_shot_args("/dev/cu.usbmodem1", &cmd);
++            assert_eq!(args[0], "--incognito", "{cmd}");
++            let f = args.iter().position(|a| *a == "-f").unwrap();
++            assert!(f > 0, "{cmd}");
++        }
++    }
++
++    #[test]
++    fn usb_and_tcp_allow_everything() {
++        for link in [LinkKind::Usb, LinkKind::Wifi] {
++            for pairing in [BlePairing::Required, BlePairing::NotRequired, BlePairing::Unknown] {
++                for action in ALL {
++                    assert_eq!(check_allowed(link, pairing, action, false), Ok(()), "{link:?} {pairing:?} {action:?}");
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn paired_ble_allows_changing_the_pin() {
++        for action in [PairingAction::SetPin, PairingAction::On] {
++            assert_eq!(check_allowed(LinkKind::Ble, BlePairing::Required, action, false), Ok(()));
++        }
++    }
++
++    #[test]
++    fn paired_ble_needs_confirmation_to_turn_off_or_forget() {
++        for action in [PairingAction::Off, PairingAction::ForgetAll] {
++            assert_eq!(
++                check_allowed(LinkKind::Ble, BlePairing::Required, action, false),
++                Err(PolicyError::NeedsConfirmation(action))
++            );
++            assert_eq!(check_allowed(LinkKind::Ble, BlePairing::Required, action, true), Ok(()));
++        }
++    }
++
++    #[test]
++    fn unpaired_or_unknown_ble_refuses_any_pin_even_when_confirmed() {
++        for pairing in [BlePairing::NotRequired, BlePairing::Unknown] {
++            for action in [PairingAction::On, PairingAction::SetPin] {
++                for confirmed in [false, true] {
++                    assert_eq!(
++                        check_allowed(LinkKind::Ble, pairing, action, confirmed),
++                        Err(PolicyError::PinOverOpenBle),
++                        "{pairing:?} {action:?}"
++                    );
++                }
++            }
++            // Nothing secret crosses the link for these.
++            assert_eq!(check_allowed(LinkKind::Ble, pairing, PairingAction::Off, false), Ok(()));
++            assert_eq!(check_allowed(LinkKind::Ble, pairing, PairingAction::ForgetAll, false), Ok(()));
++        }
++    }
++
++    #[test]
++    fn parses_a_paired_status_without_exposing_the_pin() {
++        let out = "\x1b[36m[=]\x1b[0m --- \x1b[36mBWM BLE\x1b[0m ---------------------------\n\
++                   [=] BLE................. \x1b[32mon\x1b[0m, \x1b[32mconnected\x1b[0m\n\
++                   [=] Name................ \x1b[33mProxmark5\x1b[0m\n\
++                   [=] Pairing............. \x1b[32mrequired\x1b[0m, passkey \x1b[33m482913\x1b[0m\n\
++                   [=] Bonded devices...... \x1b[33m2\x1b[0m\n";
++        let st = parse_ble_status(out, LinkKind::Usb);
++        assert_eq!(
++            st,
++            BleStatus {
++                pairing: BlePairing::Required,
++                factory_pin: Some(false),
++                bonded_count: Some(2),
++                enabled: Some(true),
++                link: LinkKind::Usb,
++            }
++        );
++        assert!(!serde_json::to_string(&st).unwrap().contains("482913"));
++    }
++
++    #[test]
++    fn parses_the_factory_pin_open_and_off_states() {
++        let factory = "[=] Pairing............. required, passkey 123456 ( default )\n";
++        assert_eq!(parse_ble_status(factory, LinkKind::Usb).factory_pin, Some(true));
++        let open = "[=] BLE................. on, advertising\n\
++                    [=] Pairing............. not required, anyone in range can connect\n";
++        let st = parse_ble_status(open, LinkKind::Ble);
++        assert_eq!((st.pairing, st.enabled, st.factory_pin), (BlePairing::NotRequired, Some(true), None));
++        let off = "[=] BLE................. off ( USB/WiFi only )\n[=] Pairing............. not required\n";
++        assert_eq!(parse_ble_status(off, LinkKind::Usb).enabled, Some(false));
++        let old = "[=] BLE................. connected ( BWM firmware w/o the on/off switch )\n";
++        let st = parse_ble_status(old, LinkKind::Usb);
++        assert_eq!((st.enabled, st.pairing), (None, BlePairing::Unknown));
++    }
++
++    #[test]
++    fn a_device_name_cannot_fake_the_pairing_line() {
++        let out = "[=] Name................ Pairing............. required\n";
++        assert_eq!(parse_ble_status(out, LinkKind::Ble).pairing, BlePairing::Unknown);
++    }
++}
+diff --git a/src-tauri/src/pm5/mod.rs b/src-tauri/src/pm5/mod.rs
+index 0e61ec8..7e42442 100644
+--- a/src-tauri/src/pm5/mod.rs
++++ b/src-tauri/src/pm5/mod.rs
+@@ -1,4 +1,5 @@
+-﻿pub mod bwm;
++﻿pub mod ble_pairing;
++pub mod bwm;
+ pub mod capabilities;
+ pub mod cep;
+ pub mod commands;
+diff --git a/src-tauri/src/pm5/wifi.rs b/src-tauri/src/pm5/wifi.rs
+index 5ef5f77..ecfd2c9 100644
+--- a/src-tauri/src/pm5/wifi.rs
++++ b/src-tauri/src/pm5/wifi.rs
+@@ -158,8 +158,12 @@ pub fn build_stop_command() -> String {
+     "pm5 bwm wifi off".to_string()
+ }
+ 
++/// `pm5 bwm ble status`. Its output holds the BLE PIN in clear, so the client
++/// runs it with `--incognito` (see `connection::needs_incognito`).
++pub const BLE_STATUS_COMMAND: &str = "pm5 bwm ble status";
++
+ pub fn build_ble_status_command() -> String {
+-    "pm5 bwm ble status".to_string()
++    BLE_STATUS_COMMAND.to_string()
+ }
+ 
+ /// Whether the BWM makes a BLE client pair (passkey) before it talks to it.
+@@ -367,6 +371,32 @@ pub async fn execute(
+     }
+ }
+ 
++/// Why the Wi-Fi setup is refused over this link.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct SetupRefused;
++
++impl std::fmt::Display for SetupRefused {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        write!(
++            f,
++            "The BWM does not require BLE pairing (or its state could not be read), so this Bluetooth LE link is not \
++             encrypted and the Wi-Fi password would cross it in clear. Set up Wi-Fi over USB or tcp:, or turn pairing \
++             on first (BLE PAIRING, or `pm5 bwm ble pairing --on -k <pin>`) and reconnect."
++        )
++    }
++}
++
++/// Whether `pm5 bwm wifi on` may run over `link` (owner decision,
++/// tioan/nix-phos5gui#23). Over `ble:` only when the BWM requires pairing, so
++/// the link is encrypted; there is no override. USB and `tcp:` always.
++/// Reading the status and stopping Wi-Fi carry no secret and are not checked.
++pub fn check_setup_allowed(link: LinkKind, pairing: BlePairing) -> Result<(), SetupRefused> {
++    if link == LinkKind::Ble && pairing != BlePairing::Required {
++        return Err(SetupRefused);
++    }
++    Ok(())
++}
++
+ /// Ask the BWM over `port` whether BLE pairing is required.
+ pub async fn ble_pairing(app: &AppHandle, port: &str) -> Result<BlePairing, String> {
+     match connection::run_command_with_timeout(app, port, &build_ble_status_command(), QUERY_TIMEOUT)
+@@ -381,6 +411,29 @@ pub async fn ble_pairing(app: &AppHandle, port: &str) -> Result<BlePairing, Stri
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn setup_over_unpaired_or_unknown_ble_is_refused() {
++        for pairing in [BlePairing::NotRequired, BlePairing::Unknown] {
++            assert_eq!(check_setup_allowed(LinkKind::Ble, pairing), Err(SetupRefused));
++        }
++    }
++
++    #[test]
++    fn setup_over_paired_ble_usb_and_tcp_is_allowed() {
++        assert_eq!(check_setup_allowed(LinkKind::Ble, BlePairing::Required), Ok(()));
++        for link in [LinkKind::Usb, LinkKind::Wifi] {
++            for pairing in [BlePairing::Required, BlePairing::NotRequired, BlePairing::Unknown] {
++                assert_eq!(check_setup_allowed(link, pairing), Ok(()));
++            }
++        }
++    }
++
++    #[test]
++    fn the_refusal_points_to_usb_tcp_and_pairing() {
++        let msg = SetupRefused.to_string();
++        assert!(msg.contains("USB") && msg.contains("tcp:") && msg.contains("pm5 bwm ble pairing --on -k <pin>"));
++    }
++
+     #[test]
+     fn reads_the_pairing_state_of_the_ble_status() {
+         let required = "[=] Pairing............. required, passkey 482913\n";
+diff --git a/src/components/panels/BlePairingDialog.tsx b/src/components/panels/BlePairingDialog.tsx
+new file mode 100644
+index 0000000..96c9dd2
+--- /dev/null
++++ b/src/components/panels/BlePairingDialog.tsx
+@@ -0,0 +1,307 @@
++import { useCallback, useEffect, useRef, useState } from 'react';
++import { invoke } from '@tauri-apps/api/core';
++
++type LinkKind = 'usb' | 'ble' | 'wifi';
++type BlePairing = 'required' | 'not_required' | 'unknown';
++type PairingAction = 'on' | 'set_pin' | 'off' | 'forget_all';
++
++/** Mirrors `pm5::ble_pairing::BleStatus` on the Rust side. Never holds the PIN. */
++interface BleStatus {
++  pairing: BlePairing;
++  factory_pin: boolean | null;
++  bonded_count: number | null;
++  enabled: boolean | null;
++  link: LinkKind;
++}
++
++/** Mirrors `pm5::ble_pairing::ChangeResult`. */
++interface ChangeResult {
++  status: BleStatus | null;
++  reread_error: string | null;
++}
++
++export interface BlePairingDialogProps {
++  port: string;
++  onClose: () => void;
++}
++
++const LINK_TEXT: Record<LinkKind, string> = { usb: 'USB', ble: 'Bluetooth LE', wifi: 'Wi-Fi' };
++const PAIRING_TEXT: Record<BlePairing, string> = {
++  required: 'Required (link encrypted)',
++  not_required: 'Not required (anyone in range can connect)',
++  unknown: 'Unknown',
++};
++
++function errorText(err: unknown): string {
++  if (typeof err === 'string') return err;
++  if (err instanceof Error) return err.message;
++  return JSON.stringify(err);
++}
++
++const fieldStyle = {
++  background: 'var(--bg-void)',
++  color: 'var(--green-bright)',
++  border: '1px solid var(--green-dim)',
++  fontFamily: 'var(--font-mono)',
++  fontSize: '13px',
++  padding: '4px 8px',
++  width: '100%',
++  boxSizing: 'border-box' as const,
++};
++
++const buttonStyle = (disabled: boolean) => ({
++  background: 'var(--bg-void)',
++  color: 'var(--green-bright)',
++  border: '1px solid var(--green-dim)',
++  fontFamily: 'var(--font-mono)',
++  fontSize: '12px',
++  padding: '4px 10px',
++  cursor: disabled ? 'not-allowed' : 'pointer',
++  opacity: disabled ? 0.6 : 1,
++});
++
++const PIN_RE = /^[0-9]{6}$/;
++
++/**
++ * BLE pairing of the BWM: show the state, turn pairing on with a PIN, change
++ * the PIN, turn it off, forget bonded devices.
++ *
++ * The rules per link are enforced in the backend (`ble_pairing::check_allowed`);
++ * the dialog only mirrors them so the user sees why a button is off. The PIN is
++ * held in component state until it has been sent and is cleared then.
++ */
++export function BlePairingDialog({ port, onClose }: BlePairingDialogProps) {
++  const [status, setStatus] = useState<BleStatus | null>(null);
++  const [pin, setPin] = useState('');
++  const [confirmed, setConfirmed] = useState(false);
++  const [busy, setBusy] = useState(true);
++  const [error, setError] = useState<string | null>(null);
++  const [notice, setNotice] = useState<string | null>(null);
++  const pinRef = useRef<HTMLInputElement>(null);
++
++  const refresh = useCallback(async () => {
++    setBusy(true);
++    setError(null);
++    try {
++      setStatus(await invoke<BleStatus>('bwm_ble_status', { port }));
++    } catch (err) {
++      setError(errorText(err));
++    } finally {
++      setBusy(false);
++    }
++  }, [port]);
++
++  useEffect(() => {
++    void refresh();
++  }, [refresh]);
++
++  useEffect(() => {
++    pinRef.current?.focus();
++  }, []);
++
++  useEffect(() => {
++    const onKey = (e: KeyboardEvent) => {
++      if (e.key === 'Escape' && !busy) onClose();
++    };
++    window.addEventListener('keydown', onKey);
++    return () => window.removeEventListener('keydown', onKey);
++  }, [busy, onClose]);
++
++  const isBle = status?.link === 'ble';
++  const paired = status?.pairing === 'required';
++  // Same rules as the backend: no PIN over an unencrypted BLE link; off and
++  // forget over a paired BLE link only with the user's confirmation.
++  const pinLocked = isBle && !paired;
++  const needsConfirm = isBle && paired;
++  const pinValid = PIN_RE.test(pin) && pin !== '123456';
++  const canPin = !busy && status !== null && !pinLocked && pinValid;
++  const canOff = !busy && status !== null && paired && (!needsConfirm || confirmed);
++  const canForget = !busy && status !== null && (!needsConfirm || confirmed);
++
++  const change = async (action: PairingAction) => {
++    setBusy(true);
++    setError(null);
++    setNotice(null);
++    try {
++      const result = await invoke<ChangeResult>('bwm_ble_pairing_change', {
++        port,
++        action,
++        pin: action === 'on' || action === 'set_pin' ? pin : null,
++        confirmed,
++      });
++      // The PIN has done its job; do not keep it around.
++      setPin('');
++      setConfirmed(false);
++      if (result.status) setStatus(result.status);
++      const repair =
++        action === 'off'
++          ? 'Pairing is off. Devices can connect without a PIN now.'
++          : 'Devices paired before have to forget the BWM and pair again with the new PIN (on macOS: System Settings, Bluetooth, the BWM, Forget This Device).';
++      setNotice(
++        result.reread_error
++          ? `${repair} The new state could not be read back (${result.reread_error}); over Bluetooth LE the link drops when pairing is switched. Reconnect and press REFRESH.`
++          : repair,
++      );
++    } catch (err) {
++      setError(errorText(err));
++    } finally {
++      setBusy(false);
++    }
++  };
++
++  const pinHint =
++    pin.length === 0
++      ? null
++      : !PIN_RE.test(pin)
++        ? 'The PIN must be exactly 6 digits.'
++        : pin === '123456'
++          ? '123456 is the factory PIN. Choose another one.'
++          : null;
++
++  return (
++    <div
++      style={{
++        position: 'fixed',
++        inset: 0,
++        background: 'rgba(0,0,0,0.7)',
++        display: 'flex',
++        alignItems: 'center',
++        justifyContent: 'center',
++        zIndex: 100,
++      }}
++    >
++      <div
++        role="dialog"
++        aria-modal="true"
++        aria-labelledby="ble-pairing-title"
++        style={{
++          fontFamily: 'var(--font-mono)',
++          fontSize: '13px',
++          color: 'var(--green-bright)',
++          background: 'var(--bg-panel)',
++          border: '1px solid var(--green-dim)',
++          boxShadow: '0 0 6px rgba(0,255,65,0.15)',
++          padding: '12px 16px',
++          width: 'min(500px, 92vw)',
++          display: 'grid',
++          gap: '10px',
++        }}
++      >
++        <div id="ble-pairing-title" style={{ fontSize: '11px', letterSpacing: '2px', fontWeight: 600 }}>
++          BLE PAIRING
++        </div>
++        <div style={{ color: 'var(--green-dim)', fontSize: '12px' }}>
++          Link: {status ? LINK_TEXT[status.link] : '...'} · {port}
++        </div>
++
++        {status && (
++          <div
++            style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '4px 12px', fontSize: '12px' }}
++            aria-live="polite"
++          >
++            <span style={{ color: 'var(--green-dim)' }}>BLE</span>
++            <span>{status.enabled === null ? '-' : status.enabled ? 'On' : 'Off'}</span>
++            <span style={{ color: 'var(--green-dim)' }}>PAIRING</span>
++            <span style={{ color: paired ? 'var(--green-bright)' : 'var(--amber)' }}>
++              {PAIRING_TEXT[status.pairing]}
++            </span>
++            <span style={{ color: 'var(--green-dim)' }}>PIN</span>
++            <span style={{ color: status.factory_pin ? 'var(--amber)' : undefined }}>
++              {status.factory_pin === null ? '-' : status.factory_pin ? 'Factory PIN 123456, change it' : 'Own PIN set'}
++            </span>
++            <span style={{ color: 'var(--green-dim)' }}>BONDED</span>
++            <span>{status.bonded_count ?? '-'}</span>
++          </div>
++        )}
++
++        {pinLocked && (
++          <div
++            role="alert"
++            style={{ color: 'var(--amber)', border: '1px solid var(--amber)', padding: '6px 8px', fontSize: '12px' }}
++          >
++            [!] This Bluetooth LE link is not encrypted (the BWM does not require pairing
++            {status?.pairing === 'unknown' ? ', or its state could not be read' : ''}). A PIN sent over it could be read
++            by anyone nearby, so setting one is locked here. Connect the Proxmark5 with USB or over Wi-Fi (tcp:) to turn
++            pairing on.
++          </div>
++        )}
++        {needsConfirm && (
++          <div style={{ color: 'var(--amber)', fontSize: '12px' }}>
++            Over Bluetooth LE a PIN change keeps this link, but this Mac has to pair again with the new PIN next time.
++            Turning pairing off leaves the link unencrypted and drops it; forgetting the bonds removes this Mac too.
++            <label style={{ display: 'flex', gap: '6px', marginTop: '6px', alignItems: 'center' }}>
++              <input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
++              I understand, allow TURN OFF and FORGET over Bluetooth LE
++            </label>
++          </div>
++        )}
++
++        <label style={{ display: 'grid', gap: '2px' }}>
++          <span style={{ color: 'var(--green-dim)', fontSize: '11px' }}>NEW PIN (6 digits)</span>
++          <input
++            ref={pinRef}
++            type="password"
++            inputMode="numeric"
++            pattern="[0-9]{6}"
++            value={pin}
++            maxLength={6}
++            autoComplete="off"
++            spellCheck={false}
++            disabled={pinLocked}
++            aria-describedby={pinHint ? 'ble-pin-hint' : undefined}
++            onChange={(e) => setPin(e.target.value.replace(/[^0-9]/g, ''))}
++            style={fieldStyle}
++          />
++          {pinHint && (
++            <span id="ble-pin-hint" style={{ color: 'var(--amber)', fontSize: '11px' }}>
++              {pinHint}
++            </span>
++          )}
++        </label>
++
++        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
++          {paired ? (
++            <button type="button" onClick={() => void change('set_pin')} disabled={!canPin} style={buttonStyle(!canPin)}>
++              CHANGE PIN
++            </button>
++          ) : (
++            <button type="button" onClick={() => void change('on')} disabled={!canPin} style={buttonStyle(!canPin)}>
++              TURN ON WITH PIN
++            </button>
++          )}
++          <button type="button" onClick={() => void change('off')} disabled={!canOff} style={buttonStyle(!canOff)}>
++            TURN OFF
++          </button>
++          <button
++            type="button"
++            onClick={() => void change('forget_all')}
++            disabled={!canForget}
++            style={buttonStyle(!canForget)}
++          >
++            FORGET ALL BONDS
++          </button>
++          <button type="button" onClick={() => void refresh()} disabled={busy} style={buttonStyle(busy)}>
++            {busy ? 'WORKING...' : 'REFRESH'}
++          </button>
++          <button type="button" onClick={onClose} disabled={busy} style={buttonStyle(busy)}>
++            CLOSE
++          </button>
++        </div>
++
++        {error && (
++          <div
++            role="alert"
++            style={{ color: 'var(--amber)', border: '1px solid var(--amber)', padding: '6px 8px', fontSize: '12px' }}
++          >
++            [!] {error}
++          </div>
++        )}
++        {notice && (
++          <div style={{ color: 'var(--green-bright)', fontSize: '12px' }} aria-live="polite">
++            {notice}
++          </div>
++        )}
++      </div>
++    </div>
++  );
++}
+diff --git a/src/components/panels/BwmPanel.tsx b/src/components/panels/BwmPanel.tsx
+index 7c69d12..656d357 100644
+--- a/src/components/panels/BwmPanel.tsx
++++ b/src/components/panels/BwmPanel.tsx
+@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
+ import { invoke } from '@tauri-apps/api/core';
+ import { TerminalPanel } from '../shared/TerminalPanel';
+ import { WifiSetupDialog } from './WifiSetupDialog';
++import { BlePairingDialog } from './BlePairingDialog';
+ 
+ export interface BwmBatteryStatus {
+   voltage_mv: number;
+@@ -25,6 +26,7 @@ export function BwmPanel({ port, canAccessBwm, pollIntervalMs = 5000 }: BwmPanel
+   const [error, setError] = useState<string | null>(null);
+   const [pollingEnabled, setPollingEnabled] = useState<boolean>(true);
+   const [wifiOpen, setWifiOpen] = useState<boolean>(false);
++  const [pairingOpen, setPairingOpen] = useState<boolean>(false);
+   const requestSeq = useRef(0);
+ 
+   const fetchStatus = useCallback(
+@@ -146,6 +148,23 @@ export function BwmPanel({ port, canAccessBwm, pollIntervalMs = 5000 }: BwmPanel
+           >
+             WI-FI SETUP
+           </button>
++          <button
++            type="button"
++            onClick={() => setPairingOpen(true)}
++            disabled={!port}
++            style={{
++              background: 'var(--bg-void)',
++              color: 'var(--green-bright)',
++              border: '1px solid var(--green-dim)',
++              fontFamily: 'var(--font-mono)',
++              fontSize: '12px',
++              padding: '4px 10px',
++              cursor: port ? 'pointer' : 'not-allowed',
++              opacity: port ? 1 : 0.6,
++            }}
++          >
++            BLE PAIRING
++          </button>
+           <span style={{ color: 'var(--green-dim)', fontSize: '11px' }}>
+             {port ? `PORT ${port}` : 'NO PORT'} · {pollIntervalMs / 1000}s
+           </span>
+@@ -246,6 +265,7 @@ export function BwmPanel({ port, canAccessBwm, pollIntervalMs = 5000 }: BwmPanel
+         )}
+       </div>
+       {wifiOpen && <WifiSetupDialog port={port} onClose={() => setWifiOpen(false)} />}
++      {pairingOpen && <BlePairingDialog port={port} onClose={() => setPairingOpen(false)} />}
+     </TerminalPanel>
+   );
+ }
+diff --git a/src/components/panels/WifiSetupDialog.tsx b/src/components/panels/WifiSetupDialog.tsx
+index 985a3f0..38b16a7 100644
+--- a/src/components/panels/WifiSetupDialog.tsx
++++ b/src/components/panels/WifiSetupDialog.tsx
+@@ -82,7 +82,6 @@ export function WifiSetupDialog({ port, onClose }: WifiSetupDialogProps) {
+   const [link, setLink] = useState<LinkKind | null>(null);
+   const [ssid, setSsid] = useState('');
+   const [pwd, setPwd] = useState('');
+-  const [acknowledgeBle, setAcknowledgeBle] = useState(false);
+   // Only asked on a BLE link. `null` while the question is open.
+   const [pairing, setPairing] = useState<BlePairing | null>(null);
+   const [busy, setBusy] = useState(false);
+@@ -149,8 +148,10 @@ export function WifiSetupDialog({ port, onClose }: WifiSetupDialogProps) {
+   // A BLE link is only safe for the password when the BWM requires pairing.
+   const bleChecking = isBle && pairing === null;
+   const bleOpen = isBle && pairing !== null && pairing !== 'required';
+-  const canStart =
+-    !busy && link !== null && !bleChecking && ssid.length > 0 && (!bleOpen || acknowledgeBle);
++  // No override: over an unencrypted BLE link the password is never sent
++  // (tioan/nix-phos5gui#23). The backend enforces the same rule.
++  const setupLocked = bleChecking || bleOpen;
++  const canStart = !busy && link !== null && !setupLocked && ssid.length > 0;
+ 
+   const start = () =>
+     run(async () => {
+@@ -158,7 +159,6 @@ export function WifiSetupDialog({ port, onClose }: WifiSetupDialogProps) {
+         port,
+         ssid,
+         pwd,
+-        acknowledgeBle,
+       });
+       // The password has done its job; do not keep it around.
+       setPwd('');
+@@ -231,18 +231,11 @@ export function WifiSetupDialog({ port, onClose }: WifiSetupDialogProps) {
+             role="alert"
+             style={{ color: 'var(--amber)', border: '1px solid var(--amber)', padding: '6px 8px', fontSize: '12px' }}
+           >
+-            [!] The BWM does not require pairing{pairing === 'unknown' ? ' (or it could not be read)' : ''}, so the
+-            Bluetooth LE link is not encrypted. Anyone nearby could read the Wi-Fi password while it is sent. Connect
+-            the Proxmark5 with USB for this step, or require pairing first with{' '}
+-            <code>pm5 bwm ble pairing --on -k &lt;pin&gt;</code>.
+-            <label style={{ display: 'flex', gap: '6px', marginTop: '6px', alignItems: 'center' }}>
+-              <input
+-                type="checkbox"
+-                checked={acknowledgeBle}
+-                onChange={(e) => setAcknowledgeBle(e.target.checked)}
+-              />
+-              I accept this and send the password over BLE
+-            </label>
++            [!] Wi-Fi setup is locked over this link. The BWM does not require pairing
++            {pairing === 'unknown' ? ' (or it could not be read)' : ''}, so the Bluetooth LE link is not encrypted and
++            the Wi-Fi password would cross it in clear. Connect the Proxmark5 with USB or over Wi-Fi (tcp:), or turn
++            pairing on first (BLE PAIRING in the BWM panel, or <code>pm5 bwm ble pairing --on -k &lt;pin&gt;</code>)
++            and reconnect. STATUS still works.
+           </div>
+         )}
+         {isWifi && (
+@@ -262,6 +255,7 @@ export function WifiSetupDialog({ port, onClose }: WifiSetupDialogProps) {
+             autoComplete="off"
+             spellCheck={false}
+             onChange={(e) => setSsid(e.target.value)}
++            disabled={setupLocked}
+             style={fieldStyle}
+           />
+         </label>
+@@ -274,6 +268,7 @@ export function WifiSetupDialog({ port, onClose }: WifiSetupDialogProps) {
+             autoComplete="off"
+             spellCheck={false}
+             onChange={(e) => setPwd(e.target.value)}
++            disabled={setupLocked}
+             style={fieldStyle}
+           />
+         </label>
