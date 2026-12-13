@@ -160,6 +160,11 @@ Not verified: the dialog in a running GUI and the commands against a real BWM.
 - values are checked like every port (`transport::is_valid_port`); invalid ones are reported on stderr and ignored;
 - order of detection candidates: `--port` first, then USB ports, then `tcp:` ports from `PHOSPHOR_TCP_PORTS` and the `tcp-ports` file, then `ble:` ports. A `--port` value that is also listed elsewhere is tried once, at its place as a `--port`. `--port` goes before USB on purpose: it is the most explicit choice there is, and the USB-before-wireless rule still holds for the configured ports.
 
+`pkgs/phos5gui-upstream-sync.patch`, two fixes taken from the upstream pull requests Dysonian-Lab/Phos5GUI #6 and #7:
+
+- two identical version strings only count as a match if they look like a client or firmware version (`<owner>/<branch>/<tag>` as the first word, each part `[A-Za-z0-9._+-]+`). The same error text on both sides (`?????`, `[!!] timeout`, `a//b`, `no version`) is a mismatch now;
+- the dead parsers `parse_rgb_status`, `parse_power_status`, `parse_fpga_status` and `parse_antenna_status` and their tests are gone; the structs stay, the commands still return them.
+
 `tauri.conf.json` is changed at build time: no Windows sidecar and DLLs, only the chosen firmware and the capabilities manifest as resources. The FPGA image comes from the client's own resources.
 
 ## Updating
