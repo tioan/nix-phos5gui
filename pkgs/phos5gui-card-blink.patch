@@ -43,7 +43,7 @@ index 050319c..7a4aa5f 100644
          }
          None => {
 diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
-index b616879..85cf345 100644
+index 42846f5..ce3bf2e 100644
 --- a/src-tauri/src/lib.rs
 +++ b/src-tauri/src/lib.rs
 @@ -70,6 +70,9 @@ pub struct AntennaTestResult {
@@ -57,10 +57,10 @@ index b616879..85cf345 100644
          .plugin(tauri_plugin_shell::init())
          .plugin(tauri_plugin_opener::init())
 diff --git a/src-tauri/src/pm3/connection.rs b/src-tauri/src/pm3/connection.rs
-index b55daf8..175523c 100644
+index 6bebde3..f31ea4f 100644
 --- a/src-tauri/src/pm3/connection.rs
 +++ b/src-tauri/src/pm3/connection.rs
-@@ -1168,6 +1168,11 @@ pub async fn send_interactive_command(
+@@ -1208,6 +1208,11 @@ pub async fn send_interactive_command(
  /// `send` serialises commands through the inner async mutex.
  pub struct ManagedPm5Session {
      session: Arc<tokio::sync::Mutex<Option<Pm5Session>>>,
@@ -72,7 +72,7 @@ index b55daf8..175523c 100644
  }
  
  /// Longest an NG query waits for the session: a command that is running
-@@ -1226,9 +1231,21 @@ impl ManagedPm5Session {
+@@ -1266,9 +1271,21 @@ impl ManagedPm5Session {
      pub fn new() -> Self {
          Self {
              session: Arc::new(tokio::sync::Mutex::new(None)),
@@ -94,7 +94,7 @@ index b55daf8..175523c 100644
      /// Start (or replace) the interactive session for `port`.
      pub async fn start(&self, port: &str) -> Result<(), AppError> {
          if transport::is_ble_port(port) {
-@@ -1259,6 +1276,7 @@ impl ManagedPm5Session {
+@@ -1299,6 +1316,7 @@ impl ManagedPm5Session {
          } else {
              release_ble_link();
          }
@@ -102,7 +102,7 @@ index b55daf8..175523c 100644
          Ok(())
      }
  
-@@ -1273,6 +1291,7 @@ impl ManagedPm5Session {
+@@ -1313,6 +1331,7 @@ impl ManagedPm5Session {
              session.stop().await;
          }
          release_ble_link();
@@ -110,7 +110,7 @@ index b55daf8..175523c 100644
      }
  }
  
-@@ -2308,7 +2327,7 @@ mod tests {
+@@ -2348,7 +2367,7 @@ mod tests {
      use super::{
          friendly_exit_code, interpret_pm3_result, is_banner_only, is_card_dependent,
          is_safe_pm3_command_chain, is_t55xx_memory_cmd, pm3_error_line, rejected_command,
@@ -119,7 +119,7 @@ index b55daf8..175523c 100644
      };
      use super::{acquire_port_lock, enumerated_or_fallback, only_probeable_ports, order_candidates, port_is_valid, wireless_candidate_score};
      use crate::probe::transport;
-@@ -2419,6 +2438,20 @@ mod tests {
+@@ -2489,6 +2508,20 @@ mod tests {
          drop(first);
      }
  
@@ -142,10 +142,10 @@ index b55daf8..175523c 100644
          assert!(validate_interactive_command("hw version").is_ok());
 diff --git a/src-tauri/src/probe/card_blink.rs b/src-tauri/src/probe/card_blink.rs
 new file mode 100644
-index 0000000..6b4f2cd
+index 0000000..1cb8bd3
 --- /dev/null
 +++ b/src-tauri/src/probe/card_blink.rs
-@@ -0,0 +1,560 @@
+@@ -0,0 +1,572 @@
 +//! LED blink on the PM5 when a scan has found a card.
 +//!
 +//! The GUI sets the antenna RGB LED with CMD_PM5_RGB_SET (0x0178, payload
@@ -259,9 +259,14 @@ index 0000000..6b4f2cd
 +}
 +
 +/// Whether a blink applies to this device and link: a PM5 on a USB serial
-+/// or `tcp:` port.
++/// or `tcp:` port. `ble:` is left out on purpose: BLE is a single slow link
++/// (tracked separately).
 +pub fn applies_to(model: &str, port: &str) -> bool {
-+    is_pm5_model(model) && transport::is_valid_port(port)
++    is_pm5_model(model)
++        && matches!(
++            transport::classify_port(port),
++            Some(transport::PortKind::Serial | transport::PortKind::Tcp { .. })
++        )
 +}
 +
 +/// All conditions known before the port is tried.
@@ -479,6 +484,13 @@ index 0000000..6b4f2cd
 +        assert!(!applies_to("Proxmark3 RDV4", "/dev/ttyACM0"));
 +        assert!(!applies_to("Proxmark3 RDV4", "tcp:192.168.4.1:18888"));
 +        assert!(!applies_to("Proxmark5", "not a port"));
++    }
++
++    #[test]
++    fn ble_ports_never_blink() {
++        assert!(!applies_to("Proxmark5", "ble:Proxmark5"));
++        assert!(!applies_to("PM5 RDV", "ble:Proxmark5"));
++        assert!(!should_blink("Proxmark5", "ble:Proxmark5", false, true));
 +    }
 +
 +    #[test]
