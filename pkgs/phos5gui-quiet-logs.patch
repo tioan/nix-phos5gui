@@ -1,0 +1,169 @@
+diff --git a/src-tauri/src/pm3/connection.rs b/src-tauri/src/pm3/connection.rs
+index fea434c..41b8278 100644
+--- a/src-tauri/src/pm3/connection.rs
++++ b/src-tauri/src/pm3/connection.rs
+@@ -28,24 +28,27 @@ pub struct Pm3OutputPayload {
+     pub is_error: bool,
+ }
+ 
++/// The non-empty, trimmed lines the terminal panel gets for `text`.
++fn terminal_lines(text: &str) -> Vec<String> {
++    text.lines()
++        .map(str::trim)
++        .filter(|l| !l.is_empty())
++        .map(str::to_string)
++        .collect()
++}
++
++fn emit_to_terminal(app: &AppHandle, text: &str, is_error: bool) {
++    for text in terminal_lines(text) {
++        let _ = app.emit("pm3-output", Pm3OutputPayload { text, is_error });
++    }
++}
++
+ /// Emit raw PM3 output to the frontend terminal panel AND write to debug log.
+ pub fn emit_output(app: &AppHandle, text: &str, is_error: bool) {
+     // The client echoes the command line it runs, and `pm5 bwm wifi on` carries a
+     // password: nothing may reach the terminal panel or the log with it.
+     let text = &crate::logging::redact_secrets(text);
+-    for line in text.lines() {
+-        let trimmed = line.trim();
+-        if trimmed.is_empty() {
+-            continue;
+-        }
+-        let _ = app.emit(
+-            "pm3-output",
+-            Pm3OutputPayload {
+-                text: trimmed.to_string(),
+-                is_error,
+-            },
+-        );
+-    }
++    emit_to_terminal(app, text, is_error);
+     // Append to the SESSION log rather than writing a file per chunk.
+     //
+     // The previous implementation created a NEW numbered file for every output
+@@ -66,6 +69,15 @@ pub fn emit_output(app: &AppHandle, text: &str, is_error: bool) {
+     ));
+ }
+ 
++/// Show the output of a command in the terminal panel, without a second copy
++/// in the session log: `execute_pm3` has already written it there, verbatim,
++/// in the command's raw output block (`logging::command`). Going through
++/// `emit_output` as well made the log show every command's output twice, as
++/// if it had been sent twice.
++pub fn emit_command_output(app: &AppHandle, text: &str) {
++    emit_to_terminal(app, &crate::logging::redact_secrets(text), false);
++}
++
+ /// Maximum time to wait for a PM3 subprocess to complete (30 seconds).
+ const PM3_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+ 
+@@ -285,7 +297,7 @@ pub async fn run_t55xx_memory_command(
+     emit_output(app, &format!("pm3 --> {}", chained), false);
+     match execute_pm3(app, port, &chained, PM3_COMMAND_TIMEOUT, true).await {
+         Ok(output) => {
+-            emit_output(app, &output, false);
++            emit_command_output(app, &output);
+             Ok(output)
+         }
+         Err(e) => {
+@@ -754,7 +766,7 @@ pub async fn run_command_with_timeout(
+     emit_output(app, &format!("pm3 --> {}", cmd), false);
+     match execute_pm3(app, port, cmd, wait, false).await {
+         Ok(output) => {
+-            emit_output(app, &output, false);
++            emit_command_output(app, &output);
+             Ok(output)
+         }
+         Err(e) => {
+@@ -818,7 +830,7 @@ pub async fn run_command_quick(app: &AppHandle, port: &str, cmd: &str) -> Result
+     emit_output(app, &format!("pm3 --> {} (quick)", cmd), false);
+     match execute_pm3(app, port, cmd, DETECT_COMMAND_TIMEOUT, false).await {
+         Ok(output) => {
+-            emit_output(app, &output, false);
++            emit_command_output(app, &output);
+             Ok(output)
+         }
+         Err(e) => {
+@@ -861,7 +873,7 @@ pub async fn run_search_command(
+     // `hf search` are full-spectrum sweeps that legitimately take ~11s.
+     match execute_pm3(app, port, cmd, SEARCH_COMMAND_TIMEOUT, true).await {
+         Ok(output) => {
+-            emit_output(app, &output, false);
++            emit_command_output(app, &output);
+             Ok(output)
+         }
+         Err(e) => {
+@@ -2588,6 +2600,12 @@ mod tests {
+         assert!(validate_interactive_command("hw version\r\n").is_err());
+     }
+ 
++    #[test]
++    fn terminal_lines_drop_blank_lines_and_trim() {
++        assert_eq!(super::terminal_lines("  a \n\n\t\n b\r\n"), ["a", "b"]);
++        assert!(super::terminal_lines("\n  \n").is_empty());
++    }
++
+     /// Verbatim PM3 output for `lf t55xx danger raw`. Exit code 0.
+     #[test]
+     fn flags_unexpected_argument() {
+diff --git a/src-tauri/src/probe/client_ng.rs b/src-tauri/src/probe/client_ng.rs
+index 6bc5ed3..26bed92 100644
+--- a/src-tauri/src/probe/client_ng.rs
++++ b/src-tauri/src/probe/client_ng.rs
+@@ -149,12 +149,18 @@ pub trait ClientRunner: Send {
+         -> Result<String, AppError>;
+ }
+ 
+-/// Arguments of the client process: the port, flush after every print, the
+-/// relay script and its parameters. The port is validated by the caller; the
+-/// other values are numbers and hex.
++/// Arguments of the client process: `--incognito`, the port, flush after every
++/// print, the relay script and its parameters. The port is validated by the
++/// caller; the other values are numbers and hex.
++///
++/// `--incognito` goes first, before `-f` (the client reads its options in
++/// order, see `connection::one_shot_args`). A relayed exchange is background
++/// traffic, the BWM panel polls every few seconds, and without it every one
++/// left a new session log file in the client's state directory.
+ pub fn client_args(port: &str, request: &Request) -> Vec<String> {
+     let payload = payload_arg(&request.payload);
+     vec![
++        "--incognito".into(),
+         "-p".into(),
+         port.into(),
+         "-f".into(),
+@@ -773,6 +779,7 @@ mod tests {
+         assert_eq!(
+             args,
+             [
++                "--incognito",
+                 "-p",
+                 "ble:Proxmark5",
+                 "-f",
+@@ -792,7 +799,10 @@ mod tests {
+                 wait: Duration::from_millis(1),
+             },
+         );
+-        assert_eq!(empty[7], "-");
++        assert_eq!(empty[8], "-");
++        let incognito = empty.iter().position(|a| a == "--incognito").unwrap();
++        let f = empty.iter().position(|a| a == "-f").unwrap();
++        assert!(incognito < f, "with -f first the client still creates a log file");
+     }
+ 
+     #[test]
+diff --git a/src-tauri/src/probe/ng_protocol.rs b/src-tauri/src/probe/ng_protocol.rs
+index d5b914d..db79068 100644
+--- a/src-tauri/src/probe/ng_protocol.rs
++++ b/src-tauri/src/probe/ng_protocol.rs
+@@ -654,7 +654,7 @@ mod tests {
+         let script = std::fs::read_to_string(work.join("phos5gui-ng.lua")).unwrap_or_default();
+         let _ = std::fs::remove_dir_all(&work);
+         assert_eq!(result.expect("query"), vec![7, 8]);
+-        assert_eq!(seen.trim(), "-p ble:Proxmark5 -f -l phos5gui-ng.lua -- 389 - 6000");
++        assert_eq!(seen.trim(), "--incognito -p ble:Proxmark5 -f -l phos5gui-ng.lua -- 389 - 6000");
+         assert!(script.contains("core.SendCommandNG"));
+     }
+ 
