@@ -207,7 +207,7 @@ Not verified: the dialog in a running GUI and the commands against a real BWM.
 - the client reads the payload of `core.SendCommandNG` from a hex string and cuts it at 1024 characters, so a frame with more than 512 payload bytes was sent truncated and never got a reply; the GUI then waited for its timeout. `client_ng` now refuses such a frame before it uses the session or starts a client, with an error that names the command, the size and the limit;
 - no current caller reaches the limit: the PING of the capabilities probe carries 32 bytes, the RGB frames 3 bytes, all other panel queries none. The limit matters only for future callers, so there is nothing to test on hardware.
 
-Not verified on hardware (Claude does the hardware test on gusto): the saved time over Wi-Fi and BLE, and the log of a real connect.
+Not verified on hardware yet: the saved time over Wi-Fi and BLE, and the log of a real connect.
 
 `tauri.conf.json` is changed at build time: no Windows sidecar and DLLs, only the chosen firmware and the capabilities manifest as resources. The FPGA image comes from the client's own resources.
 
