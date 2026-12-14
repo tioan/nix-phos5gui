@@ -1,6 +1,6 @@
-# Rules for contributors and coding agents
+# Notes for contributors
 
-These rules apply to every change to this repository, by people and by agents (Claude Code reads them via `CLAUDE.md`, Kiro, Codex and others read `AGENTS.md` directly).
+These rules apply to every change to this repository.
 
 ## XDG Base Directory Specification (mandatory, macOS too)
 
