@@ -207,7 +207,7 @@ index 2292faa..b9655cc 100644
 +///
 +/// `--incognito` goes first, before `-f`: the client reads its options in
 +/// order, and with `-f --incognito` a log file is still created (checked on
-+/// hardware, nixlab#1216). Every one-shot spawn builds its arguments here, so
++/// hardware). Every one-shot spawn builds its arguments here, so
 +/// no path can forget it.
 +fn one_shot_args<'a>(port: &'a str, cmd: &'a str) -> Vec<&'a str> {
 +    let mut args = Vec::with_capacity(6);

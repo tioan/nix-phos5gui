@@ -21,7 +21,7 @@ index 41b8278..43fedf5 100644
 +++ b/src-tauri/src/pm3/connection.rs
 @@ -329,21 +329,79 @@ fn needs_incognito(cmd: &str) -> bool {
  /// order, and with `-f --incognito` a log file is still created (checked on
- /// hardware, nixlab#1216). Every one-shot spawn builds its arguments here, so
+ /// hardware). Every one-shot spawn builds its arguments here, so
  /// no path can forget it.
 -pub(crate) fn one_shot_args<'a>(port: &'a str, cmd: &'a str) -> Vec<&'a str> {
 +///
