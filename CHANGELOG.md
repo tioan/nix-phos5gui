@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.11 – 2026-12-15
+
+The BLE relay rejects oversized NG payloads.
+
+- The BLE relay refuses NG payloads over 512 bytes (new patch `phos5gui-ng-payload-limit`).
+
 ## v0.1.10 – 2026-12-14
 
 Fewer redundant device queries per scan.
