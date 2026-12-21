@@ -156,7 +156,6 @@ rustPlatform.buildRustPackage (finalAttrs: {
   # The tcp-resolve-once patch: resolve the tcp: host name once per app start, see README. On top of the previous patch, no new crates.
   # The card-blink-ble patch: card-found blink over BLE, see README. On top of the previous patch, no new crates.
   # The scan-dedupe patch: one `hf 14a info` per scan and one capabilities probe per connection, see README. On top of the previous patch, no new crates.
-  # The ng-payload-limit patch: the NG relay refuses payloads over 512 bytes, see README. On top of the previous patch, no new crates.
   patches = [
     ./phos5gui-unix.patch
     ./phos5gui-tcp-transport.patch
@@ -175,7 +174,6 @@ rustPlatform.buildRustPackage (finalAttrs: {
     ./phos5gui-tcp-resolve-once.patch
     ./phos5gui-card-blink-ble.patch
     ./phos5gui-scan-dedupe.patch
-    ./phos5gui-ng-payload-limit.patch
   ];
 
   cargoRoot = "src-tauri";

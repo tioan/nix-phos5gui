@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.12 – 2026-12-21
+
+The NG payload limit leaves the BLE relay again.
+
+- Patch `phos5gui-ng-payload-limit` removed: it only worked around a proxmark3 client limit, now reported as RfidResearchGroup/proxmark3#4156, and Dysonian-Lab/Phos5GUI#17 no longer carries it.
+
 ## v0.1.11 – 2026-12-15
 
 The BLE relay rejects oversized NG payloads.
